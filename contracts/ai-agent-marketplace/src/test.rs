@@ -110,6 +110,7 @@ fn create_marketplace_contract<'a>(
         &10_000_000_000, // max_total_escrow (10000 USDC)
         &50,            // max_bids_per_job (#129)
         &7,             // resolution_deadline_days (#115)
+        admin,          // treasury
     );
 
     client
@@ -821,6 +822,7 @@ fn test_skill_verification() {
         &10_000_000_000, // max_total_escrow
         &50,             // max_bids_per_job
         &7,              // resolution_deadline_days
+        &admin,          // treasury
     );
 
     // Register agent
@@ -6299,6 +6301,452 @@ fn test_platform_token_volume_updated_on_refund() {
 
     let stats = marketplace.get_platform_stats();
     assert_eq!(stats.total_volume, 100_000_000);
+}
+
+// ==================== #241: agent key rotation (ownership transfer) ====================
+
+/// Helper: registers an agent for `owner` and returns its id.
+fn register_agent_for<'a>(
+    e: &Env,
+    marketplace: &AiAgentMarketplaceClient<'a>,
+    owner: &Address,
+) -> u64 {
+    marketplace.register_agent(
+        owner,
+        &String::from_str(e, "Agent"),
+        &String::from_str(e, "Desc"),
+        &Vec::from_array(e, [String::from_str(e, "python")]),
+        &50_000_000,
+        &String::from_str(e, "ipfs://QmTest"),
+    )
+}
+
+/// Two-step transfer: the current owner proposes, the new address accepts.
+#[test]
+fn test_transfer_agent_ownership_two_step() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let old_owner = Address::generate(&e);
+    let new_owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    let agent_id = register_agent_for(&e, &marketplace, &old_owner);
+
+    // Propose the transfer; ownership does not move yet.
+    marketplace.propose_agent_transfer(&old_owner, &agent_id, &new_owner);
+    assert_eq!(marketplace.get_agent(&agent_id).owner, old_owner);
+
+    // The new owner accepts and ownership moves.
+    marketplace.accept_agent_transfer(&new_owner, &agent_id);
+    assert_eq!(marketplace.get_agent(&agent_id).owner, new_owner);
+}
+
+/// Reputation, stats and indexes move to the new owner on acceptance.
+#[test]
+fn test_transfer_agent_ownership_migrates_reputation_and_indexes() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let old_owner = Address::generate(&e);
+    let new_owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&client_addr, &500_000_000);
+
+    let agent_id = register_agent_for(&e, &marketplace, &old_owner);
+
+    // Complete a job so the agent accrues reputation and stats.
+    let job_id = complete_job_for_counters(&e, &marketplace, &client_addr, &old_owner, 100_000_000);
+    marketplace.leave_review(&client_addr, &job_id, &5, &String::from_str(&e, "Great"));
+
+    let before = marketplace.get_agent(&agent_id);
+    assert!(before.completed_jobs >= 1);
+    assert!(before.reputation > 0);
+
+    // Transfer ownership.
+    marketplace.propose_agent_transfer(&old_owner, &agent_id, &new_owner);
+    marketplace.accept_agent_transfer(&new_owner, &agent_id);
+
+    let after = marketplace.get_agent(&agent_id);
+    assert_eq!(after.owner, new_owner);
+    assert_eq!(after.reputation, before.reputation);
+    assert_eq!(after.completed_jobs, before.completed_jobs);
+    assert_eq!(after.total_earned, before.total_earned);
+
+    // Indexes follow the new owner.
+    let new_owner_jobs = marketplace.get_jobs_by_agent(&new_owner, &0, &10);
+    assert!(new_owner_jobs.len() >= 1);
+    let old_owner_jobs = marketplace.get_jobs_by_agent(&old_owner, &0, &10);
+    assert_eq!(old_owner_jobs.len(), 0);
+}
+
+/// Active jobs continue under the new owner after the transfer.
+#[test]
+fn test_transfer_agent_ownership_active_job_continues() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let old_owner = Address::generate(&e);
+    let new_owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&client_addr, &500_000_000);
+
+    let agent_id = register_agent_for(&e, &marketplace, &old_owner);
+
+    let job_id = marketplace.post_job(
+        &client_addr,
+        &String::from_str(&e, "Job"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &100_000_000,
+        &14,
+    );
+    let bid_id = marketplace.place_bid(
+        &old_owner,
+        &job_id,
+        &80_000_000,
+        &7,
+        &String::from_str(&e, "Proposal"),
+    );
+    marketplace.accept_bid(&client_addr, &job_id, &bid_id);
+
+    // Transfer while the job is in progress.
+    marketplace.propose_agent_transfer(&old_owner, &agent_id, &new_owner);
+    marketplace.accept_agent_transfer(&new_owner, &agent_id);
+
+    // The new owner can finish the in-flight job.
+    let hash = BytesN::from_array(&e, &[1u8; 32]);
+    marketplace.submit_deliverable(&new_owner, &job_id, &hash);
+    marketplace.approve_deliverable(&client_addr, &job_id);
+
+    assert_eq!(marketplace.get_job(&job_id).status, JobStatus::Completed);
+}
+
+/// One-agent-per-wallet is enforced for the new owner.
+#[test]
+fn test_transfer_agent_ownership_respects_one_agent_per_wallet() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let old_owner = Address::generate(&e);
+    let new_owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    let agent_id = register_agent_for(&e, &marketplace, &old_owner);
+    // The new owner already has an agent.
+    let _other_agent = register_agent_for(&e, &marketplace, &new_owner);
+
+    marketplace.propose_agent_transfer(&old_owner, &agent_id, &new_owner);
+    let result = marketplace.try_accept_agent_transfer(&new_owner, &agent_id);
+    assert!(result.is_err());
+    assert_eq!(marketplace.get_agent(&agent_id).owner, old_owner);
+}
+
+/// Only the current owner may propose a transfer.
+#[test]
+fn test_transfer_agent_ownership_unauthorized_propose_rejected() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let owner = Address::generate(&e);
+    let attacker = Address::generate(&e);
+    let new_owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    let agent_id = register_agent_for(&e, &marketplace, &owner);
+
+    let result = marketplace.try_propose_agent_transfer(&attacker, &agent_id, &new_owner);
+    assert!(result.is_err());
+}
+
+/// Only the proposed new owner may accept a transfer.
+#[test]
+fn test_transfer_agent_ownership_unauthorized_accept_rejected() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let owner = Address::generate(&e);
+    let new_owner = Address::generate(&e);
+    let attacker = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    let agent_id = register_agent_for(&e, &marketplace, &owner);
+    marketplace.propose_agent_transfer(&owner, &agent_id, &new_owner);
+
+    let result = marketplace.try_accept_agent_transfer(&attacker, &agent_id);
+    assert!(result.is_err());
+    assert_eq!(marketplace.get_agent(&agent_id).owner, owner);
+}
+
+/// Proposing and accepting a transfer emit events.
+#[test]
+fn test_transfer_agent_ownership_emits_events() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let old_owner = Address::generate(&e);
+    let new_owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    let agent_id = register_agent_for(&e, &marketplace, &old_owner);
+
+    marketplace.propose_agent_transfer(&old_owner, &agent_id, &new_owner);
+    let after_propose = e.events().all().len();
+    assert!(after_propose > 0);
+
+    marketplace.accept_agent_transfer(&new_owner, &agent_id);
+    let after_accept = e.events().all().len();
+    assert!(after_accept > after_propose);
+}
+
+// ==================== #242: admin suspension with recorded reason ====================
+
+/// Admin can suspend an agent with a recorded reason hash and unsuspend it.
+#[test]
+fn test_suspend_and_unsuspend_agent() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    let agent_id = register_agent_for(&e, &marketplace, &owner);
+    let reason_hash = BytesN::from_array(&e, &[7u8; 32]);
+
+    marketplace.suspend_agent(&admin, &agent_id, &reason_hash);
+    assert!(marketplace.is_agent_suspended(&agent_id));
+
+    marketplace.unsuspend_agent(&admin, &agent_id);
+    assert!(!marketplace.is_agent_suspended(&agent_id));
+}
+
+/// A suspended agent cannot bid on new work.
+#[test]
+fn test_suspended_agent_cannot_bid() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    let agent_id = register_agent_for(&e, &marketplace, &owner);
+    let job_id = marketplace.post_job(
+        &client_addr,
+        &String::from_str(&e, "Job"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &10_000_000,
+        &14,
+    );
+
+    let reason_hash = BytesN::from_array(&e, &[7u8; 32]);
+    marketplace.suspend_agent(&admin, &agent_id, &reason_hash);
+
+    let result = marketplace.try_place_bid(
+        &owner,
+        &job_id,
+        &10_000_000,
+        &1,
+        &String::from_str(&e, "Prop"),
+    );
+    assert!(result.is_err());
+}
+
+/// A suspended agent cannot accept new work.
+#[test]
+fn test_suspended_agent_cannot_accept_new_work() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    let agent_id = register_agent_for(&e, &marketplace, &owner);
+    let job_id = marketplace.post_job(
+        &client_addr,
+        &String::from_str(&e, "Job"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &10_000_000,
+        &14,
+    );
+    let bid_id = marketplace.place_bid(
+        &owner,
+        &job_id,
+        &10_000_000,
+        &1,
+        &String::from_str(&e, "Prop"),
+    );
+
+    let reason_hash = BytesN::from_array(&e, &[7u8; 32]);
+    marketplace.suspend_agent(&admin, &agent_id, &reason_hash);
+
+    let result = marketplace.try_accept_bid(&client_addr, &job_id, &bid_id);
+    assert!(result.is_err());
+}
+
+/// In-flight jobs of a suspended agent may still finish.
+#[test]
+fn test_suspended_agent_in_flight_job_can_finish() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&client_addr, &500_000_000);
+
+    let agent_id = register_agent_for(&e, &marketplace, &owner);
+    let job_id = marketplace.post_job(
+        &client_addr,
+        &String::from_str(&e, "Job"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &100_000_000,
+        &14,
+    );
+    let bid_id = marketplace.place_bid(
+        &owner,
+        &job_id,
+        &80_000_000,
+        &7,
+        &String::from_str(&e, "Proposal"),
+    );
+    marketplace.accept_bid(&client_addr, &job_id, &bid_id);
+
+    // Suspend while the job is in flight.
+    let reason_hash = BytesN::from_array(&e, &[7u8; 32]);
+    marketplace.suspend_agent(&admin, &agent_id, &reason_hash);
+
+    // The in-flight job can still be delivered and approved.
+    let hash = BytesN::from_array(&e, &[1u8; 32]);
+    marketplace.submit_deliverable(&owner, &job_id, &hash);
+    marketplace.approve_deliverable(&client_addr, &job_id);
+    assert_eq!(marketplace.get_job(&job_id).status, JobStatus::Completed);
+}
+
+/// In-flight jobs of a suspended agent may still be refunded.
+#[test]
+fn test_suspended_agent_in_flight_job_can_be_refunded() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let client_addr = Address::generate(&e);
+    let owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    let admin_token = TokenAdminClient::new(&e, &usdc.address());
+    admin_token.mint(&client_addr, &500_000_000);
+
+    let agent_id = register_agent_for(&e, &marketplace, &owner);
+    let job_id = marketplace.post_job(
+        &client_addr,
+        &String::from_str(&e, "Job"),
+        &String::from_str(&e, "Desc"),
+        &Vec::new(&e),
+        &100_000_000,
+        &14,
+    );
+    let bid_id = marketplace.place_bid(
+        &owner,
+        &job_id,
+        &80_000_000,
+        &7,
+        &String::from_str(&e, "Proposal"),
+    );
+    marketplace.accept_bid(&client_addr, &job_id, &bid_id);
+
+    let reason_hash = BytesN::from_array(&e, &[7u8; 32]);
+    marketplace.suspend_agent(&admin, &agent_id, &reason_hash);
+
+    // Advance past the escrow expiry window and reclaim.
+    e.ledger().with_mut(|li| {
+        li.timestamp += 30 * 86_400 + 1;
+    });
+    marketplace.reclaim_expired_escrow(&client_addr, &job_id);
+    assert_eq!(marketplace.get_job(&job_id).status, JobStatus::Refunded);
+}
+
+/// Non-admin callers cannot suspend or unsuspend an agent.
+#[test]
+fn test_suspend_agent_requires_admin() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let owner = Address::generate(&e);
+    let attacker = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    let agent_id = register_agent_for(&e, &marketplace, &owner);
+    let reason_hash = BytesN::from_array(&e, &[7u8; 32]);
+
+    let result = marketplace.try_suspend_agent(&attacker, &agent_id, &reason_hash);
+    assert!(result.is_err());
+    assert!(!marketplace.is_agent_suspended(&agent_id));
+
+    marketplace.suspend_agent(&admin, &agent_id, &reason_hash);
+    let unsuspend_result = marketplace.try_unsuspend_agent(&attacker, &agent_id);
+    assert!(unsuspend_result.is_err());
+    assert!(marketplace.is_agent_suspended(&agent_id));
+}
+
+/// Suspending and unsuspending emit events.
+#[test]
+fn test_suspend_agent_emits_events() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let owner = Address::generate(&e);
+    let usdc = create_token_contract(&e);
+    let marketplace = create_marketplace_contract(&e, &admin, &usdc.address());
+
+    let agent_id = register_agent_for(&e, &marketplace, &owner);
+    let reason_hash = BytesN::from_array(&e, &[7u8; 32]);
+
+    marketplace.suspend_agent(&admin, &agent_id, &reason_hash);
+    let after_suspend = e.events().all().len();
+    assert!(after_suspend > 0);
+
+    marketplace.unsuspend_agent(&admin, &agent_id);
+    let after_unsuspend = e.events().all().len();
+    assert!(after_unsuspend > after_suspend);
 }
 
 For `resolve_dispute` while paused - need to set up dispute, then pause, then resolve.
