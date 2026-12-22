@@ -202,7 +202,30 @@ fn verify_skill(
     evidence_uri: String,
     expires_at: u64
 ) -> Result<(), Error>
+
+// Whether `skill` has a valid, unexpired attestation right now
+fn is_skill_verified(agent_id: u64, skill: String) -> Result<bool, Error>
+
+// Expiry of the latest active attestation (may be in the past); None if never verified
+fn get_skill_verification_expiry(agent_id: u64, skill: String) -> Result<Option<u64>, Error>
 ```
+
+#### Skill-verification expiry (#50)
+
+Every attestation stores the `expires_at` timestamp passed to `verify_skill`.
+An attestation counts only while `ledger.timestamp() < expires_at`. When
+`require_skill_verification` is enabled, `place_bid` rejects an agent whose
+attestation for a required skill has lapsed with `Error::VerificationExpired`
+(and one that was never verified with `Error::SkillVerificationRequired`).
+
+Validity is computed at read time, so the stored `skills_verified` flag can
+never bypass expiry: `get_agent` and `is_skill_verified` report expired,
+revoked or demoted-verifier attestations as `false`.
+
+To renew, the verifier calls `verify_skill` again with a later `expires_at`.
+Renewal works both after expiry and before it (to extend an attestation that
+is still valid). A call that does not push the expiry past the current one
+fails with `Error::SkillAlreadyVerified`.
 
 ### Job Management
 
@@ -343,6 +366,16 @@ fn leave_review(
     comment: String
 ) -> Result<(), Error>
 ```
+
+**Self-dealing restrictions (#49):** a party can never act as both sides of a
+job.
+
+- `place_bid` rejects a bid when `agent_owner` is the job's client, with
+  `Error::CannotBidOnOwnJob`. This holds even if the client has also registered
+  as an agent.
+- `leave_review` rejects a review when the reviewer would be reviewing
+  themselves (`reviewer == reviewee`), with `Error::SelfDealing`. The bidding
+  guard already makes this unreachable, so this check is defence in depth.
 
 **Resolution errors:** an unknown resolution is impossible at the type level;
 a `Split` percentage above 100 is rejected with `Error::InvalidSplit`, and any

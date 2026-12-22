@@ -549,6 +549,9 @@ pub enum Error {
     MutualCancelAlreadyRequested = 72,
     MutualCancelNotRequested = 73,
     InvalidJobUpdate = 74,
+    /// #49: Returned by `leave_review` when the reviewer would be reviewing
+    /// themselves (the job's client is also its assigned agent).
+    SelfDealing = 75,
 }
 
 /// #172: Minimum TTL (in ledgers) we keep on persistent records.  At ~5s per
@@ -1121,28 +1124,17 @@ impl AiAgentMarketplace {
 
         let now = env.ledger().timestamp();
 
-        if agent.skills_verified.get(skill.clone()).unwrap_or(false) {
-            // Allow re-verification if the existing verification has expired.
-            let agent_verifications: Vec<u64> = env.storage().instance()
-                .get(&DataKey::SkillVerificationsByAgent(agent.owner.clone()))
-                .unwrap_or(Vec::new(&env));
-            let mut is_expired = false;
-            for ver_id in agent_verifications.iter() {
-                let ver: SkillVerification = env.storage().instance()
-                    .get(&DataKey::SkillVerification(ver_id))
-                    .ok_or(Error::VerificationExpired)?;
-                if ver.skill == skill && now > ver.expires_at {
-                    is_expired = true;
-                    break;
-                }
-            }
-            if !is_expired {
-                return Err(Error::SkillAlreadyVerified);
-            }
-        }
-
         if expires_at <= now {
             return Err(Error::InvalidDeadline);
+        }
+
+        // #50: a subsequent verification renews the attestation.  It must push
+        // the expiry past the current one; anything else is a no-op re-verify.
+        // Expired attestations can always be renewed since `expires_at > now`.
+        if let Some(current_expiry) = Self::latest_attestation_expiry(&env, &agent, &skill) {
+            if expires_at <= current_expiry {
+                return Err(Error::SkillAlreadyVerified);
+            }
         }
 
         let verification = SkillVerification {
@@ -1691,10 +1683,16 @@ impl AiAgentMarketplace {
             // enabled hard verification mode.  When disabled, unverified agents
             // may bid; the `skills_verified` map is still shown on the agent
             // profile as a trust signal but does not gate participation.
-            if config.require_skill_verification
-                && !Self::has_valid_attestation(&env, &agent, &required_skill)
-            {
-                return Err(Error::SkillVerificationRequired);
+            if config.require_skill_verification {
+                // #50: expiry is checked against the stored attestation rather
+                // than the `skills_verified` flag, which may be stale.
+                match Self::latest_attestation_expiry(&env, &agent, &required_skill) {
+                    None => return Err(Error::SkillVerificationRequired),
+                    Some(expires_at) if expires_at <= env.ledger().timestamp() => {
+                        return Err(Error::VerificationExpired);
+                    }
+                    Some(_) => {}
+                }
             }
         }
 
@@ -2577,9 +2575,6 @@ impl AiAgentMarketplace {
             return Err(Error::AlreadyReviewed);
         }
 
-        let review_id = Self::next_review_id(&env)?;
-        let now = env.ledger().timestamp();
-
         // #122: never unwrap `assigned_agent`; a Completed/Refunded job without
         // an assigned agent is an error, not a trap.
         let reviewee = if job.client == reviewer {
@@ -2587,6 +2582,15 @@ impl AiAgentMarketplace {
         } else {
             job.client.clone()
         };
+
+        // #49: nobody may review themselves.  `place_bid` already blocks a
+        // client from working their own job; this is defence in depth.
+        if reviewee == reviewer {
+            return Err(Error::SelfDealing);
+        }
+
+        let review_id = Self::next_review_id(&env)?;
+        let now = env.ledger().timestamp();
 
         let review = Review {
             id: review_id,
@@ -3635,8 +3639,30 @@ impl AiAgentMarketplace {
     }
 
     /// Get agent by ID
+    ///
+    /// #50: `skills_verified` is recomputed on read, so expired, revoked or
+    /// demoted-verifier attestations are reported as `false`.
     pub fn get_agent(env: Env, agent_id: u64) -> Result<Agent, Error> {
-        Self::get_agent(&env, agent_id)
+        let mut agent = Self::get_agent(&env, agent_id)?;
+        Self::refresh_skills_verified(&env, &mut agent);
+        Ok(agent)
+    }
+
+    /// #50: Whether `skill` currently has a valid, unexpired attestation.
+    pub fn is_skill_verified(env: Env, agent_id: u64, skill: String) -> Result<bool, Error> {
+        let agent = Self::get_agent(&env, agent_id)?;
+        Ok(Self::has_valid_attestation(&env, &agent, &skill))
+    }
+
+    /// #50: Expiry timestamp of the agent's latest active attestation for
+    /// `skill`, which may already be in the past.  `None` if never verified.
+    pub fn get_skill_verification_expiry(
+        env: Env,
+        agent_id: u64,
+        skill: String,
+    ) -> Result<Option<u64>, Error> {
+        let agent = Self::get_agent(&env, agent_id)?;
+        Ok(Self::latest_attestation_expiry(&env, &agent, &skill))
     }
 
     /// Get job by ID
@@ -5037,15 +5063,18 @@ impl AiAgentMarketplace {
             .unwrap_or(false)
     }
 
-    /// #249: Returns `true` when the agent has a valid attestation for `skill`
-    /// signed by a verifier that has not been demoted.
-    fn has_valid_attestation(env: &Env, agent: &Agent, skill: &String) -> bool {
+    /// #50: Latest `expires_at` across the agent's active attestations for
+    /// `skill` (not revoked, verifier not demoted), or `None` if there are
+    /// none.  Expiry is deliberately not filtered here so callers can tell
+    /// "never verified" apart from "verification expired".
+    fn latest_attestation_expiry(env: &Env, agent: &Agent, skill: &String) -> Option<u64> {
         if !agent.skills_verified.get(skill.clone()).unwrap_or(false) {
-            return false;
+            return None;
         }
         let verifications: Vec<u64> = env.storage().instance()
             .get(&DataKey::SkillVerificationsByAgent(agent.owner.clone()))
             .unwrap_or(Vec::new(env));
+        let mut latest: Option<u64> = None;
         for ver_id in verifications.iter() {
             if let Some(ver) = env.storage().instance()
                 .get::<_, SkillVerification>(&DataKey::SkillVerification(ver_id))
@@ -5055,12 +5084,33 @@ impl AiAgentMarketplace {
                         .get::<_, bool>(&DataKey::RevokedSkillVerification(ver_id))
                         .unwrap_or(false)
                     && !Self::is_verifier_demoted(env, &ver.verified_by)
+                    && latest.map_or(true, |l| ver.expires_at > l)
                 {
-                    return true;
+                    latest = Some(ver.expires_at);
                 }
             }
         }
-        false
+        latest
+    }
+
+    /// #249: Returns `true` when the agent has a valid attestation for `skill`
+    /// signed by a verifier that has not been demoted.
+    /// #50: the attestation must also not have expired.
+    fn has_valid_attestation(env: &Env, agent: &Agent, skill: &String) -> bool {
+        match Self::latest_attestation_expiry(env, agent, skill) {
+            Some(expires_at) => expires_at > env.ledger().timestamp(),
+            None => false,
+        }
+    }
+
+    /// #50: Recompute the informational `skills_verified` flags at read time
+    /// so a stale `true` never outlives its attestation's expiry.
+    fn refresh_skills_verified(env: &Env, agent: &mut Agent) {
+        for (skill, verified) in agent.skills_verified.clone().iter() {
+            if verified && !Self::has_valid_attestation(env, agent, &skill) {
+                agent.skills_verified.set(skill, false);
+            }
+        }
     }
 
     /// #250: Resolve a skill name to its canonical form using the taxonomy.
@@ -5355,3 +5405,6 @@ mod admin_config_test;
 
 #[cfg(test)]
 mod invariant_test;
+
+#[cfg(test)]
+mod verification_expiry_self_dealing_test;
