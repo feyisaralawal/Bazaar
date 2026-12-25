@@ -28,6 +28,7 @@ storage and user wallets are covered only where they affect on-chain funds.
 | Dispute resolver (`Config.dispute_resolver`) | Trusted | A multisig or DAO. Decides disputed escrows. |
 | Skill verifiers | Semi-trusted | Added by admin; can only attach skill verifications. |
 | Platform fee recipient | Passive | Receives fees; has no contract powers. |
+| Job referrer | Passive | Receives only the configured share of a job's upfront platform fee; has no contract powers. |
 | Client | Untrusted | Posts jobs, funds escrow, approves or disputes. |
 | Agent owner | Untrusted | Registers an agent, bids, delivers, disputes, claims. |
 | Anyone | Untrusted | Can call `bump_ttl` and read-only getters. |
@@ -40,7 +41,7 @@ withdraw or sweep entrypoint for the admin.
 
 | Entrypoint | Caller | Flow |
 |------------|--------|------|
-| `accept_bid` | Client | Client → contract: `bid.amount + platform_fee`; contract → fee recipient: `platform_fee` |
+| `accept_bid` | Client | Client → contract: `bid.amount`; client → treasury and optional referrer: `platform fee` split by `referral_share_bps` |
 | `approve_deliverable` | Client | Contract → agent: `escrow.amount` (or a claimable balance) |
 | `resolve_dispute` | Resolver or admin | Contract → fee recipient: dispute fee; remainder to agent, client, or split |
 | `resolve_dispute_fallback` | Client or agent, after `dispute_deadline` | Contract → fee recipient: dispute fee; remainder split `DISPUTE_FALLBACK_AGENT_PCT` / rest |
@@ -62,6 +63,7 @@ no-op and cannot pay the keeper reward twice.
 | Pause / unpause | `set_paused`, `pause`, `unpause` | Blocks new work only (job creation, agent registration, bidding, bid acceptance, config and admin-list changes). Settlement, refund, dispute and review paths stay callable — see the pause matrix in §4.1 |
 | Denylist | `add_to_denylist`, `remove_from_denylist` | Blocks `post_job` and `place_bid` for an address |
 | Change fees | `update_config` | `platform_fee_bps` (≤ 10 000) and `platform_fee_bps_dispute` |
+| Set referral share | `set_referral_share_bps` | Referral share is bounded to 0–10 000 bps and is paid only from the platform fee |
 | Redirect fees | `update_config` | Change `platform_fee_recipient` |
 | Replace resolver | `update_config` | Change `dispute_resolver` |
 | Change timing | `update_config` | `dispute_window_days`, `escrow_expiry_days`, `max_job_deadline_days` |

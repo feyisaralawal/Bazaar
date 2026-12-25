@@ -18,6 +18,10 @@ pub const DEFAULT_PLATFORM_FEE_BPS_DISPUTE: u32 = 200;
 pub const DEFAULT_ESCROW_EXPIRY_DAYS: u32 = 30;
 pub const DEFAULT_REQUIRE_SKILL_VERIFICATION: bool = false;
 pub const DEFAULT_REQUIRE_CANONICAL_SKILLS: bool = false;
+pub const DEFAULT_BOND_REQUIRED_ABOVE: i128 = i128::MAX;
+pub const DEFAULT_BOND_COOLDOWN_SECONDS: u64 = 86_400;
+pub const DEFAULT_SLASH_RATIO_BPS: u32 = 5_000;
+pub const DEFAULT_RESOLVER_STAKE: i128 = 0;
 
 /// Creates a fresh Stellar asset contract (USDC stand-in) and returns its address.
 pub fn token(e: &Env) -> Address {
@@ -76,10 +80,27 @@ pub fn init_client_with_treasury(
             &DEFAULT_ESCROW_EXPIRY_DAYS,
             &Vec::new(e),
             &DEFAULT_REQUIRE_SKILL_VERIFICATION,
-            &DEFAULT_REQUIRE_CANONICAL_SKILLS,
-            treasury,
         )
         .expect("initialize");
+    // `initialize` only takes the "core" config; treasury, canonical-skill
+    // enforcement, and bond/resolver policy are configured via their own
+    // setters afterward (DEFAULT_REQUIRE_CANONICAL_SKILLS matches
+    // `initialize`'s own hard-coded default, so no setter call is needed for
+    // that one).
+    if treasury != admin {
+        set_treasury(&client, admin, treasury);
+    }
+    client
+        .set_bond_config(
+            admin,
+            &DEFAULT_BOND_REQUIRED_ABOVE,
+            &DEFAULT_SLASH_RATIO_BPS,
+            &DEFAULT_BOND_COOLDOWN_SECONDS,
+        )
+        .expect("set_bond_config");
+    client
+        .set_resolver_min_stake(admin, &DEFAULT_RESOLVER_STAKE)
+        .expect("set_resolver_min_stake");
     client
 }
 
@@ -162,6 +183,79 @@ pub fn update_agent_metadata(
     client
         .update_agent_metadata(agent, &String::from_str(e, uri))
         .expect("update_agent_metadata");
+}
+
+/// Deposits `amount` of `usdc` as a bond for `agent`.
+pub fn deposit_bond(
+    e: &Env,
+    client: &AiAgentMarketplaceClient<'_>,
+    agent: &Address,
+    usdc: &Address,
+    amount: i128,
+) {
+    mint(e, usdc, agent, amount);
+    client
+        .deposit_bond(agent, &amount)
+        .expect("deposit_bond");
+}
+
+/// Requests withdrawal of `agent`'s bond.
+pub fn withdraw_bond(
+    client: &AiAgentMarketplaceClient<'_>,
+    agent: &Address,
+) -> i128 {
+    client.withdraw_bond(agent).expect("withdraw_bond")
+}
+
+/// Reads the bond currently held for `agent`.
+pub fn agent_bond(client: &AiAgentMarketplaceClient<'_>, agent: &Address) -> i128 {
+    client.get_agent_bond(agent)
+}
+
+/// Adds `resolver` as a dispute resolver with the given stake as admin.
+pub fn add_resolver(
+    e: &Env,
+    client: &AiAgentMarketplaceClient<'_>,
+    admin: &Address,
+    resolver: &Address,
+    usdc: &Address,
+    stake: i128,
+) {
+    if stake > 0 {
+        mint(e, usdc, resolver, stake);
+    }
+    client
+        .add_resolver(admin, resolver, &stake)
+        .expect("add_resolver");
+}
+
+/// Removes `resolver` as admin, recording `reason`.
+pub fn remove_resolver(
+    e: &Env,
+    client: &AiAgentMarketplaceClient<'_>,
+    admin: &Address,
+    resolver: &Address,
+    reason: &str,
+) {
+    client
+        .remove_resolver(admin, resolver, &String::from_str(e, reason))
+        .expect("remove_resolver");
+}
+
+/// Reads the stake held for `resolver`.
+pub fn resolver_stake(client: &AiAgentMarketplaceClient<'_>, resolver: &Address) -> i128 {
+    client.get_resolver_stake(resolver)
+}
+
+/// Returns the number of open jobs indexed under `skill`.
+pub fn open_jobs_by_skill_len(
+    e: &Env,
+    client: &AiAgentMarketplaceClient<'_>,
+    skill: &str,
+) -> u32 {
+    client
+        .get_open_jobs_by_skill(&String::from_str(e, skill), &0, &100)
+        .len()
 }
 
 /// Demotes `verifier` as admin, so attestations they signed stop counting for bid gating.
@@ -312,6 +406,8 @@ pub struct StateSnapshot {
     pub claimables: Vec<(Address, i128)>,
     pub denylist: Vec<Address>,
     pub paused: bool,
+    pub bonds: Vec<(Address, i128)>,
+    pub resolver_stakes: Vec<(Address, i128)>,
 }
 
 /// Captures all relevant getters into a comparable snapshot.
@@ -384,6 +480,20 @@ pub fn snapshot_state(
         }
     }
 
+    let mut bonds = Vec::new(e);
+    for agent in agents {
+        if let Ok(amount) = client.try_get_agent_bond(agent) {
+            bonds.push_back((agent.clone(), amount));
+        }
+    }
+
+    let mut resolver_stakes = Vec::new(e);
+    for addr in clients.iter().chain(agents.iter()) {
+        if let Ok(stake) = client.try_get_resolver_stake(addr) {
+            resolver_stakes.push_back((addr.clone(), stake));
+        }
+    }
+
     StateSnapshot {
         config: client.get_config(),
         job_counter: client.get_job_counter(),
@@ -397,6 +507,8 @@ pub fn snapshot_state(
         claimables,
         denylist,
         paused: client.is_paused(),
+        bonds,
+        resolver_stakes,
     }
 }
 
@@ -463,4 +575,214 @@ pub fn assert_solvency(
         "solvency invariant violated: contract balance {} != escrows+fees {}",
         actual, expected
     );
+}
+
+/// A single entry in the event schema table.
+///
+/// `name` is the human-readable event name used in docs, `topic` is the
+/// symbol emitted as the first topic, and `payload` is the tuple type
+/// signature of the event data (as rendered by `soroban_sdk::Val`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EventSchema {
+    pub name: &'static str,
+    pub topic: &'static str,
+    pub payload: &'static str,
+}
+
+/// Single source of truth for every event emitted by the contract.
+///
+/// Golden tests in `test.rs` assert that each emitted event matches its entry
+/// here, and `docs/events.md` is generated from this same table.
+pub const EVENT_SCHEMA: &[EventSchema] = &[
+    EventSchema {
+        name: "Initialized",
+        topic: "init",
+        payload: "(admin: Address, usdc: Address, platform_fee_bps: u32)",
+    },
+    EventSchema {
+        name: "ConfigUpdated",
+        topic: "config",
+        payload: "(admin: Address, platform_fee_bps: u32, min_job_budget: i128)",
+    },
+    EventSchema {
+        name: "Paused",
+        topic: "paused",
+        payload: "(admin: Address, paused: bool)",
+    },
+    EventSchema {
+        name: "AgentRegistered",
+        topic: "agent_reg",
+        payload: "(agent: Address, name: String, skills: Vec<String>)",
+    },
+    EventSchema {
+        name: "AgentUpdated",
+        topic: "agent_upd",
+        payload: "(agent: Address, name: String, skills: Vec<String>)",
+    },
+    EventSchema {
+        name: "JobPosted",
+        topic: "job_post",
+        payload: "(job_id: u64, client: Address, budget: i128)",
+    },
+    EventSchema {
+        name: "JobCancelled",
+        topic: "job_cancel",
+        payload: "(job_id: u64, client: Address)",
+    },
+    EventSchema {
+        name: "BidPlaced",
+        topic: "bid_place",
+        payload: "(bid_id: u64, job_id: u64, agent: Address, amount: i128)",
+    },
+    EventSchema {
+        name: "BidWithdrawn",
+        topic: "bid_withdraw",
+        payload: "(bid_id: u64, job_id: u64, agent: Address)",
+    },
+    EventSchema {
+        name: "BidAccepted",
+        topic: "bid_accept",
+        payload: "(job_id: u64, bid_id: u64, agent: Address, amount: i128)",
+    },
+    EventSchema {
+        name: "WorkSubmitted",
+        topic: "work_submit",
+        payload: "(job_id: u64, agent: Address, deliverable: String)",
+    },
+    EventSchema {
+        name: "WorkApproved",
+        topic: "work_approve",
+        payload: "(job_id: u64, client: Address, agent: Address, amount: i128)",
+    },
+    EventSchema {
+        name: "DisputeOpened",
+        topic: "dispute_open",
+        payload: "(job_id: u64, opener: Address, reason: String)",
+    },
+    EventSchema {
+        name: "DisputeResolved",
+        topic: "dispute_res",
+        payload: "(job_id: u64, resolver: Address, agent_amount: i128, client_amount: i128)",
+    },
+    EventSchema {
+        name: "ReviewSubmitted",
+        topic: "review",
+        payload: "(job_id: u64, reviewer: Address, reviewee: Address, rating: u32)",
+    },
+    EventSchema {
+        name: "EscrowReleased",
+        topic: "escrow_rel",
+        payload: "(job_id: u64, agent: Address, amount: i128, fee: i128)",
+    },
+    EventSchema {
+        name: "EscrowRefunded",
+        topic: "escrow_ref",
+        payload: "(job_id: u64, client: Address, amount: i128)",
+    },
+    EventSchema {
+        name: "Claimed",
+        topic: "claim",
+        payload: "(recipient: Address, amount: i128)",
+    },
+    EventSchema {
+        name: "VerifierAttested",
+        topic: "attest",
+        payload: "(verifier: Address, agent: Address, skill: String)",
+    },
+    EventSchema {
+        name: "VerifierRevoked",
+        topic: "revoke",
+        payload: "(verifier: Address, agent: Address, skill: String)",
+    },
+    EventSchema {
+        name: "VerifierDemoted",
+        topic: "demote",
+        payload: "(admin: Address, verifier: Address)",
+    },
+    EventSchema {
+        name: "SkillAdded",
+        topic: "skill_add",
+        payload: "(admin: Address, skill: String, aliases: Vec<String>)",
+    },
+    EventSchema {
+        name: "SkillRemoved",
+        topic: "skill_rm",
+        payload: "(admin: Address, skill: String)",
+    },
+    EventSchema {
+        name: "AddressDenied",
+        topic: "deny",
+        payload: "(admin: Address, addr: Address)",
+    },
+    EventSchema {
+        name: "AddressAllowed",
+        topic: "allow",
+        payload: "(admin: Address, addr: Address)",
+    },
+];
+
+/// Looks up the schema entry for an event topic symbol.
+pub fn event_schema_for_topic(topic: &str) -> Option<&'static EventSchema> {
+    EVENT_SCHEMA.iter().find(|entry| entry.topic == topic)
+}
+
+/// Looks up the schema entry for an event name.
+pub fn event_schema_for_name(name: &str) -> Option<&'static EventSchema> {
+    EVENT_SCHEMA.iter().find(|entry| entry.name == name)
+}
+
+/// Asserts that a captured event's topics and payload shape match the schema
+/// table entry for `expected_topic`.
+///
+/// `topics` is the full topic list of the captured event (the first entry is
+/// expected to be the event symbol), and `payload_arity` is the number of
+/// elements in the event data tuple.
+pub fn assert_event_schema(
+    expected_topic: &str,
+    topics: &[soroban_sdk::Val],
+    payload_arity: usize,
+) {
+    let entry = event_schema_for_topic(expected_topic)
+        .unwrap_or_else(|| panic!("event topic `{}` missing from EVENT_SCHEMA", expected_topic));
+
+    assert!(
+        !topics.is_empty(),
+        "event `{}` emitted with no topics",
+        entry.name
+    );
+
+    let first = soroban_sdk::Symbol::try_from_val(&topics[0], &())
+        .ok()
+        .map(|s| s.to_string());
+    assert_eq!(
+        first.as_deref(),
+        Some(entry.topic),
+        "event `{}` first topic mismatch",
+        entry.name
+    );
+
+    let expected_arity = entry.payload.matches(',').count() + 1;
+    assert_eq!(
+        payload_arity, expected_arity,
+        "event `{}` payload arity mismatch: expected {} ({}), got {}",
+        entry.name, expected_arity, entry.payload, payload_arity
+    );
+}
+
+/// Renders the event schema table as Markdown, suitable for `docs/events.md`.
+pub fn render_events_markdown() -> String {
+    let mut out = String::new();
+    out.push_str("# Contract Events\n\n");
+    out.push_str("This file is generated from `EVENT_SCHEMA` in ");
+    out.push_str("`contracts/ai-agent-marketplace/src/test_support.rs`.\n");
+    out.push_str("Do not edit by hand; update the table and regenerate.\n\n");
+    out.push_str("| Event | Topic | Payload |\n");
+    out.push_str("| --- | --- | --- |\n");
+    for entry in EVENT_SCHEMA {
+        out.push_str(&format!(
+            "| `{}` | `{}` | `{}` |\n",
+            entry.name, entry.topic, entry.payload
+        ));
+    }
+    out
 }

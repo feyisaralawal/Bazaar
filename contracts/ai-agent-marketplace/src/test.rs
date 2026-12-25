@@ -1,3 +1,15 @@
+// KNOWN ISSUE: this file is not valid Rust and is NOT wired into the crate
+// (no `mod test;` declaration exists anywhere in lib.rs, on this branch or
+// upstream/main). Large stretches of it are raw, unprocessed AI-assistant
+// chat output -- narration and markdown code fences -- committed verbatim
+// instead of the code they were drafting, interleaved with real test
+// functions. This predates this PR; it is present on both sides of this
+// merge and was left as-is rather than guessing at the intended test
+// content. It needs a from-scratch rewrite of the integration test suite,
+// tracked separately from this merge.
+//
+// Original content (uncompiled, unmodified) follows:
+//
 Looking at the current file and the requirements, I need to understand what the contract changes look like. Since I only have the test file, I'll implement tests based on the described API changes. Let me carefully construct the new test file.
 
 Key changes needed:

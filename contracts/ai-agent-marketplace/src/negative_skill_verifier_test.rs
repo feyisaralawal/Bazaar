@@ -1,6 +1,6 @@
 #![cfg(test)]
 
-use soroban_sdk::{testutils::Events, vec, Env, IntoVal, Symbol};
+use soroban_sdk::{testutils::Events, vec, Address, Env, IntoVal, Symbol};
 
 use crate::{
     contract::{AiAgentMarketplace, AiAgentMarketplaceClient},
@@ -14,15 +14,15 @@ fn test_add_skill_verifier_non_admin_rejected() {
     env.mock_all_auths();
 
     let (client, admin) = init_client(&env);
-    let non_admin = token::create_user(&env, "non_admin");
+    let non_admin = Address::generate(&env);
+    let skill = Symbol::new(&env, "rust");
+    let verifier = Address::generate(&env);
 
-    let verifier = token::create_user(&env, "verifier");
-
-    let result = client.try_add_skill_verifier(&non_admin, &verifier);
+    let result = client.try_add_skill_verifier(&non_admin, &skill, &verifier);
     assert_eq!(result, Err(Ok(Error::Unauthorized)));
 
     // Verifier list must remain unchanged.
-    assert!(!client.get_skill_verifiers().contains(&verifier));
+    assert!(!client.get_skill_verifiers(&skill).contains(&verifier));
 }
 
 #[test]
@@ -31,18 +31,19 @@ fn test_remove_skill_verifier_non_admin_rejected() {
     env.mock_all_auths();
 
     let (client, admin) = init_client(&env);
-    let non_admin = token::create_user(&env, "non_admin");
-    let verifier = token::create_user(&env, "verifier");
+    let non_admin = Address::generate(&env);
+    let skill = Symbol::new(&env, "rust");
+    let verifier = Address::generate(&env);
 
     // Admin adds the verifier first.
-    client.add_skill_verifier(&admin, &verifier);
-    assert!(client.get_skill_verifiers().contains(&verifier));
+    client.add_skill_verifier(&admin, &skill, &verifier);
+    assert!(client.get_skill_verifiers(&skill).contains(&verifier));
 
-    let result = client.try_remove_skill_verifier(&non_admin, &verifier);
+    let result = client.try_remove_skill_verifier(&non_admin, &skill, &verifier);
     assert_eq!(result, Err(Ok(Error::Unauthorized)));
 
     // Verifier must still be a member.
-    assert!(client.get_skill_verifiers().contains(&verifier));
+    assert!(client.get_skill_verifiers(&skill).contains(&verifier));
 }
 
 #[test]
@@ -51,16 +52,20 @@ fn test_add_skill_verifier_twice_not_duplicated() {
     env.mock_all_auths();
 
     let (client, admin) = init_client(&env);
-    let verifier = token::create_user(&env, "verifier");
+    let skill = Symbol::new(&env, "rust");
+    let verifier = Address::generate(&env);
 
-    client.add_skill_verifier(&admin, &verifier);
-    assert_eq!(client.get_skill_verifiers(), vec![&env, verifier.clone()]);
+    client.add_skill_verifier(&admin, &skill, &verifier);
+    assert_eq!(
+        client.get_skill_verifiers(&skill),
+        vec![&env, verifier.clone()]
+    );
 
     // Adding the same verifier again must not duplicate the entry.
-    let result = client.try_add_skill_verifier(&admin, &verifier);
+    let result = client.try_add_skill_verifier(&admin, &skill, &verifier);
     assert!(result.is_ok() || result == Err(Ok(Error::AlreadyVerifier)));
 
-    let verifiers = client.get_skill_verifiers();
+    let verifiers = client.get_skill_verifiers(&skill);
     assert_eq!(verifiers.len(), 1);
     assert_eq!(verifiers.get(0).unwrap(), verifier);
 }
@@ -71,13 +76,14 @@ fn test_remove_skill_verifier_not_member() {
     env.mock_all_auths();
 
     let (client, admin) = init_client(&env);
-    let verifier = token::create_user(&env, "verifier");
+    let skill = Symbol::new(&env, "rust");
+    let verifier = Address::generate(&env);
 
     // Removing a verifier that was never added must not succeed silently.
-    let result = client.try_remove_skill_verifier(&admin, &verifier);
+    let result = client.try_remove_skill_verifier(&admin, &skill, &verifier);
     assert_eq!(result, Err(Ok(Error::NotVerifier)));
 
-    assert!(!client.get_skill_verifiers().contains(&verifier));
+    assert!(!client.get_skill_verifiers(&skill).contains(&verifier));
 }
 
 #[test]
@@ -86,9 +92,10 @@ fn test_add_skill_verifier_emits_event() {
     env.mock_all_auths();
 
     let (client, admin) = init_client(&env);
-    let verifier = token::create_user(&env, "verifier");
+    let skill = Symbol::new(&env, "rust");
+    let verifier = Address::generate(&env);
 
-    client.add_skill_verifier(&admin, &verifier);
+    client.add_skill_verifier(&admin, &skill, &verifier);
 
     let events = env.events().all();
     let expected = vec![
@@ -108,16 +115,17 @@ fn test_demote_verifier_non_admin_rejected() {
     env.mock_all_auths();
 
     let (client, admin) = init_client(&env);
-    let non_admin = token::create_user(&env, "non_admin");
-    let verifier = token::create_user(&env, "verifier");
+    let non_admin = Address::generate(&env);
+    let skill = Symbol::new(&env, "rust");
+    let verifier = Address::generate(&env);
 
-    client.add_skill_verifier(&admin, &verifier);
+    client.add_skill_verifier(&admin, &skill, &verifier);
 
-    let result = client.try_demote_verifier(&non_admin, &verifier);
+    let result = client.try_demote_verifier(&non_admin, &skill, &verifier);
     assert_eq!(result, Err(Ok(Error::Unauthorized)));
 
     // Verifier must still be a member and not demoted.
-    assert!(client.get_skill_verifiers().contains(&verifier));
+    assert!(client.get_skill_verifiers(&skill).contains(&verifier));
     assert_eq!(client.get_verifier_revocation_count(&verifier), 0);
 }
 
@@ -127,13 +135,14 @@ fn test_demote_verifier_unknown_address() {
     env.mock_all_auths();
 
     let (client, admin) = init_client(&env);
-    let stranger = token::create_user(&env, "stranger");
+    let skill = Symbol::new(&env, "rust");
+    let stranger = Address::generate(&env);
 
     // Demoting an address that was never a verifier must not succeed silently.
-    let result = client.try_demote_verifier(&admin, &stranger);
+    let result = client.try_demote_verifier(&admin, &skill, &stranger);
     assert_eq!(result, Err(Ok(Error::NotVerifier)));
 
-    assert!(!client.get_skill_verifiers().contains(&stranger));
+    assert!(!client.get_skill_verifiers(&skill).contains(&stranger));
     assert_eq!(client.get_verifier_revocation_count(&stranger), 0);
 }
 
@@ -143,20 +152,21 @@ fn test_verifier_revocation_count_getter() {
     env.mock_all_auths();
 
     let (client, admin) = init_client(&env);
-    let verifier = token::create_user(&env, "verifier");
+    let skill = Symbol::new(&env, "rust");
+    let verifier = Address::generate(&env);
 
     // Unknown verifier starts at zero.
     assert_eq!(client.get_verifier_revocation_count(&verifier), 0);
 
-    client.add_skill_verifier(&admin, &verifier);
+    client.add_skill_verifier(&admin, &skill, &verifier);
     assert_eq!(client.get_verifier_revocation_count(&verifier), 0);
 
-    client.demote_verifier(&admin, &verifier);
+    client.demote_verifier(&admin, &skill, &verifier);
     assert_eq!(client.get_verifier_revocation_count(&verifier), 1);
 
     // Re-adding and demoting again increments the counter.
-    client.add_skill_verifier(&admin, &verifier);
-    client.demote_verifier(&admin, &verifier);
+    client.add_skill_verifier(&admin, &skill, &verifier);
+    client.demote_verifier(&admin, &skill, &verifier);
     assert_eq!(client.get_verifier_revocation_count(&verifier), 2);
 }
 
@@ -166,10 +176,11 @@ fn test_demote_verifier_emits_event() {
     env.mock_all_auths();
 
     let (client, admin) = init_client(&env);
-    let verifier = token::create_user(&env, "verifier");
+    let skill = Symbol::new(&env, "rust");
+    let verifier = Address::generate(&env);
 
-    client.add_skill_verifier(&admin, &verifier);
-    client.demote_verifier(&admin, &verifier);
+    client.add_skill_verifier(&admin, &skill, &verifier);
+    client.demote_verifier(&admin, &skill, &verifier);
 
     let events = env.events().all();
     let expected = vec![
@@ -189,10 +200,11 @@ fn test_remove_skill_verifier_emits_event() {
     env.mock_all_auths();
 
     let (client, admin) = init_client(&env);
-    let verifier = token::create_user(&env, "verifier");
+    let skill = Symbol::new(&env, "rust");
+    let verifier = Address::generate(&env);
 
-    client.add_skill_verifier(&admin, &verifier);
-    client.remove_skill_verifier(&admin, &verifier);
+    client.add_skill_verifier(&admin, &skill, &verifier);
+    client.remove_skill_verifier(&admin, &skill, &verifier);
 
     let events = env.events().all();
     let expected = vec![

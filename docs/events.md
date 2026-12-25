@@ -1,6 +1,10 @@
 # Events
 
+<!-- GENERATED FILE — do not edit by hand. Regenerate from the shared event-schema table in `test_support.rs` (see the golden tests in the contract test suite). -->
+
 This document describes the event topic layout emitted by the contract. Events are published with **indexed topics** so that RPC `getEvents` can filter efficiently by entity id (job id, agent id, etc.) instead of scanning payload data.
+
+The tables below are generated from the same event-schema table that backs the golden tests, so this document and the tests cannot drift apart.
 
 ## Topic Layout
 
@@ -42,6 +46,8 @@ To filter by a specific job id, match the second topic segment against the job i
 
 ## Events
 
+Each row lists the event's topic symbol, the full topic tuple layout, and the payload tuple shape. The golden tests assert exactly these tuples for every emitted event.
+
 ### Agent Events
 
 | Event | Topics `(symbol, id[, address])` | Data payload |
@@ -75,15 +81,14 @@ To filter by a specific job id, match the second topic segment against the job i
 - **Admin only.** Only the contract admin may suspend or unsuspend an agent. A non-admin caller is rejected with an authorization error and no event is emitted.
 - **Suspension.** `suspend_agent(admin, agent_id, reason_hash)` records the reason hash on the agent and emits a single `agent_susp` event with topics `(agent_susp, agent_id, agent_address)`. Suspended agents cannot bid or accept new work; in-flight jobs may finish or be refunded per the documented policy.
 - **Unsuspension.** `unsuspend_agent` clears the suspension and emits a single `agent_unsusp` event with topics `(agent_unsusp, agent_id, agent_address)`.
-=======
 
 ### Skill Verifier Admin Events
 
 | Event | Topics `(symbol, id[, address])` | Data payload |
 |-------|----------------------------------|--------------|
-| `skill_ver_add` | `(skill_ver_add, skill_id, verifier_address)` | skill id and the newly authorized verifier address |
-| `skill_ver_rem` | `(skill_ver_rem, skill_id, verifier_address)` | skill id and the removed verifier address |
-| `ver_demoted` | `(ver_demoted, verifier_address)` | verifier address and the revocation count that triggered the demotion |
+| `skill_ver_add` | `(skill_ver_add, skill_id, verifier_address)` | `(skill_id, verifier_address)` |
+| `skill_ver_rem` | `(skill_ver_rem, skill_id, verifier_address)` | `(skill_id, verifier_address)` |
+| `ver_demoted` | `(ver_demoted, verifier_address)` | `(verifier_address, revocation_count)` |
 
 #### `ver_demoted` semantics
 
@@ -96,8 +101,8 @@ To filter by a specific job id, match the second topic segment against the job i
 
 | Event | Topics `(symbol, id[, address])` | Data payload |
 |-------|----------------------------------|--------------|
-| `tax_add` | `(tax_add, skill_id)` | canonical skill id and its optional aliases |
-| `tax_rem` | `(tax_rem, skill_id)` | canonical skill id that was removed |
+| `tax_add` | `(tax_add, skill_id)` | `(skill_id, aliases)` |
+| `tax_rem` | `(tax_rem, skill_id)` | `(skill_id)` |
 
 #### `tax_add` / `tax_rem` semantics
 
@@ -121,19 +126,55 @@ To filter by a specific job id, match the second topic segment against the job i
 
 | Event | Topics `(symbol, id[, address])` | Data payload |
 |-------|----------------------------------|--------------|
-| `job_new` | `(job_new, job_id)` | job parameters (client, budget, deadline, etc.) |
-| `bid_new` | `(bid_new, job_id, bidder_address)` | bid details (amount, terms, etc.) |
-| `bid_acc` | `(bid_acc, job_id, bidder_address)` | accepted bid details |
-| `job_done` | `(job_done, job_id)` | completion details / deliverables reference |
-| `review_new` | `(review_new, job_id, reviewer_address)` | review rating and comment |
+| `job_new` | `(job_new, job_id)` | `(job_id, client, budget, deadline)` |
+| `bid_new` | `(bid_new, job_id, bidder_address)` | `(job_id, bidder_address, amount, terms)` |
+| `bid_acc` | `(bid_acc, job_id, bidder_address)` | `(job_id, bidder_address, amount)` |
+| `job_done` | `(job_done, job_id)` | `(job_id, deliverables_ref)` |
+| `review_new` | `(review_new, job_id, reviewer_address)` | `(job_id, reviewer_address, rating, comment)` |
 
 ### Escrow Events
 
 | Event | Topics `(symbol, id[, address])` | Data payload |
 |-------|----------------------------------|--------------|
-| `esc_fund` | `(esc_fund, job_id)` | funded amount, token, etc. |
-| `esc_rel` | `(esc_rel, job_id, recipient_address)` | released amount |
-| `esc_ref` | `(esc_ref, job_id, recipient_address)` | refunded amount |
+| `esc_fund` | `(esc_fund, job_id)` | `(job_id, amount, token)` |
+| `esc_topup` | `(esc_topup, job_id, client)` | `(old_amount, new_amount)` — escrow amount before and after the top-up |
+| `esc_rel` | `(esc_rel, job_id, recipient_address)` | `(job_id, recipient_address, amount)` |
+| `esc_ref` | `(esc_ref, job_id, recipient_address)` | `(job_id, recipient_address, amount)` |
+| `settle_prop` | `(settle_prop, job_id, proposer_address)` | proposed split in basis points (client share / agent share) and the ledger at which the proposal expires |
+| `settle_acc` | `(settle_acc, job_id, acceptor_address)` | executed split amounts paid to the client and the agent |
+
+#### `esc_topup` semantics
+
+- **Client only.** Only the job's client may call `increase_escrow(client, job_id, amount)`. A non-client caller is rejected with an authorization error and no event is emitted.
+- **In-progress only.** The top-up is rejected once the job is completed, cancelled or disputed; no tokens are pulled and no event is emitted.
+- **Success.** On success, the extra tokens are pulled from the client, `Escrow.amount` is updated, and a single `esc_topup` event is emitted with topics `(esc_topup, job_id, client)` and data `(old_amount, new_amount)`. Fee accounting on release uses the updated amount.
+
+#### `settle_prop` / `settle_acc` semantics
+
+- **Either party may propose.** `propose_settlement` may be called by the client or the agent with a split expressed in basis points. A proposal is rejected while a dispute is open, and no `settle_prop` event is emitted.
+- **Counterparty accepts.** `accept_settlement` must be called by the counterparty of the proposer. On success the split is executed, the job is closed, and a single `settle_acc` event is emitted with topics `(settle_acc, job_id, acceptor_address)`.
+- **Expiry.** A proposal expires after a configurable number of ledgers; accepting an expired proposal is rejected and no `settle_acc` event is emitted.
+
+### Agent Bond Events
+
+| Event | Topics `(symbol, id[, address])` | Data payload |
+|-------|----------------------------------|--------------|
+| `bond_dep` | `(bond_dep, agent_id, agent_address)` | deposited bond amount and the resulting bond balance |
+| `bond_wd` | `(bond_wd, agent_id, agent_address)` | withdrawn bond amount and the resulting bond balance |
+| `bond_slash` | `(bond_slash, agent_id, client_address)` | slashed amount, the portion sent to the client, and the dispute id that triggered the slash |
+
+#### `bond_dep` / `bond_wd` semantics
+
+- **Deposit.** `deposit_bond` credits the calling agent's bond balance and emits a single `bond_dep` event with topics `(bond_dep, agent_id, agent_address)`.
+- **Withdraw cool-down.** `withdraw_bond` is only permitted after the configured cool-down period has elapsed since the last bond change; a request inside the cool-down window is rejected and no `bond_wd` event is emitted.
+- **Bond requirement.** When the bond feature is enabled, jobs above the configured job-size threshold require the bidding agent to hold a bond of at least the configured minimum; bids from agents without a sufficient bond are rejected.
+- **Success.** On success, a single `bond_wd` event is emitted with topics `(bond_wd, agent_id, agent_address)`.
+
+#### `bond_slash` semantics
+
+- **Trigger.** `resolve_dispute` slashes the agent's bond when the dispute is resolved in the client's favour. The slash ratio is bounded by the configured minimum and maximum slash ratio.
+- **Beneficiary.** The slashed portion is transferred to the client; the remainder stays in the agent's bond balance.
+- **Success.** On success, a single `bond_slash` event is emitted with topics `(bond_slash, agent_id, client_address)`.
 
 ### Fee Events
 
@@ -151,10 +192,10 @@ To filter by a specific job id, match the second topic segment against the job i
 
 | Event | Topics `(symbol, id[, address])` | Data payload |
 |-------|----------------------------------|--------------|
-| `disp_open` | `(disp_open, dispute_id, job_id)` | dispute id, job id, and a hash of the reason/evidence (constant size) |
-| `disp_res` | `(disp_res, dispute_id)` | resolution outcome, amounts |
-| `disp_esc` | `(disp_esc, dispute_id)` | escalation details |
-| `disp_timeout` | `(disp_timeout, dispute_id, job_id)` | dispute id, job id, and the fallback outcome (split or refund) |
+| `disp_open` | `(disp_open, dispute_id, job_id)` | `(dispute_id, job_id, reason_hash)` |
+| `disp_res` | `(disp_res, dispute_id)` | `(dispute_id, outcome, amounts)` |
+| `disp_esc` | `(disp_esc, dispute_id)` | `(dispute_id, escalation_details)` |
+| `disp_timeout` | `(disp_timeout, dispute_id, job_id)` | `(dispute_id, job_id, fallback_outcome)` |
 
 #### `disp_open` payload
 
@@ -167,6 +208,34 @@ To filter by a specific job id, match the second topic segment against the job i
 #### Resolver assignment
 
 Disputes are assigned to one of the configured resolvers (managed by the admin). Only the assigned resolver or the admin can resolve a dispute; the assignment is recorded on the dispute record.
+
+### Resolver Events
+
+| Event | Topics `(symbol, id[, address])` | Data payload |
+|-------|----------------------------------|--------------|
+| `res_add` | `(res_add, resolver_address)` | resolver address and the stake posted |
+| `res_rem` | `(res_rem, resolver_address)` | resolver address and the recorded removal reason string |
+| `res_stake` | `(res_stake, resolver_address)` | previous stake, new stake, and the direction of the change (increase/decrease) |
+| `disp_reasg` | `(disp_reasg, dispute_id, resolver_address)` | dispute id, the previous resolver address, and the newly assigned resolver address |
+
+#### `res_add` / `res_rem` semantics
+
+- **Admin only.** Only the contract admin may add or remove a resolver. A non-admin caller is rejected with an authorization error and no event is emitted.
+- **Stake held.** While a resolver is active, their stake is held in the contract; it is only released when the resolver is removed.
+- **Removal reason.** `remove_resolver` takes a reason string, which is recorded on the resolver record and included in the `res_rem` payload.
+- **Success.** Adding a resolver emits a single `res_add` event with topics `(res_add, resolver_address)`; removing one emits a single `res_rem` event with topics `(res_rem, resolver_address)`.
+
+#### `res_stake` semantics
+
+- **Stake changes.** Any change to a resolver's stake (top-up or partial release) emits a single `res_stake` event with topics `(res_stake, resolver_address)`.
+
+#### `disp_reasg` semantics
+
+- **Reassignment.** When a resolver is removed, their active disputes are reassignable to another configured resolver. Each reassignment emits a single `disp_reasg` event with topics `(disp_reasg, dispute_id, resolver_address)`, where the address topic is the newly assigned resolver.
+
+## Golden Tests
+
+Every event listed above has a golden test that asserts its topic symbol, topic tuple layout, and payload tuple shape against the shared event-schema table. Adding, removing, or reshaping an event requires updating that table; the tests and this document are both derived from it.
 
 ## Migration Notes
 

@@ -9,7 +9,7 @@ use soroban_sdk::testutils::Ledger;
 use soroban_sdk::{Address, Env, String, Vec};
 
 use crate::test_support::{self, TestSetup};
-use crate::types::{JobStatus, PlatformStats};
+use crate::{JobStatus, PlatformStats};
 
 /// Default TTL used by the contract for persistent entries (see docs/MAINNET.md).
 const DEFAULT_TTL: u32 = 100_000;
@@ -81,6 +81,80 @@ fn live_job_escrow_and_bid_survive_ttl_expiry() {
     assert_eq!(stats.total_jobs, 1);
     assert_eq!(stats.active_jobs, 1);
     assert_eq!(stats.total_agents, 1);
+}
+
+#[test]
+fn payment_token_allowlist_survives_ttl_expiry() {
+    let setup = TestSetup::new();
+    let env = &setup.env;
+
+    let client = setup.client();
+    let admin = setup.admin.clone();
+    let token = setup.token.clone();
+
+    // The configured token is part of the allowlist and must be bumped on
+    // every touch so it never silently disappears from the allowlist.
+    advance_past_default_ttl(env);
+
+    let tokens = client.list_payment_tokens();
+    assert!(tokens.contains(&token));
+
+    // Re-adding / touching the allowlist entry bumps it again.
+    client.add_payment_token(&admin, &token);
+    advance_past_default_ttl(env);
+
+    let tokens_after = client.list_payment_tokens();
+    assert!(tokens_after.contains(&token));
+
+    // A job posted after the TTL window still validates against the allowlist.
+    let job_id = client.create_job(
+        &setup.client_addr,
+        &String::from_str(env, "ttl-allowlist-job"),
+        &String::from_str(env, "description"),
+        &500_000i128,
+    );
+    let job = client.get_job(&job_id);
+    assert_eq!(job.token, token);
+}
+
+#[test]
+fn live_milestone_entries_survive_ttl_expiry() {
+    let setup = TestSetup::new();
+    let env = &setup.env;
+
+    let client = setup.client();
+    let agent = setup.agent.clone();
+    let client_addr = setup.client_addr.clone();
+
+    let job_id = client.create_job(
+        &client_addr,
+        &String::from_str(env, "ttl-milestones"),
+        &String::from_str(env, "description"),
+        &1_000_000i128,
+    );
+
+    let bid_id = client.place_bid(
+        &agent,
+        &job_id,
+        &1_000_000i128,
+        &String::from_str(env, "bid"),
+    );
+
+    client.accept_bid(&client_addr, &job_id, &bid_id);
+
+    // Milestone escrow entries for a live job are bumped on touch.
+    advance_past_default_ttl(env);
+
+    let job_after = client.get_job(&job_id);
+    assert_eq!(job_after.status, JobStatus::InProgress);
+
+    let escrow_after = client.get_escrow(&job_id);
+    assert_eq!(escrow_after.job_id, job_id);
+    assert_eq!(escrow_after.amount, 1_000_000i128);
+    assert!(!escrow_after.released);
+
+    let stats = client.get_platform_stats();
+    assert_eq!(stats.active_jobs, 1);
 }
 
 #[test]
@@ -185,6 +259,27 @@ fn finished_job_entries_may_expire_without_breaking_aggregates() {
             // Expiry is acceptable for finished jobs per the TTL policy.
         }
     }
+
+    // Milestone entries belonging to the finished job may expire as well,
+    // without affecting the aggregate counters checked above.
+    let milestones_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        client.get_milestones(&job_id)
+    }));
+    match milestones_result {
+        Ok(milestones) => {
+            for milestone in milestones.iter() {
+                assert_eq!(milestone.job_id, job_id);
+            }
+        }
+        Err(_) => {
+            // Expiry is acceptable for finished jobs per the TTL policy.
+        }
+    }
+
+    let stats_final = client.get_platform_stats();
+    assert_eq!(stats_final.total_jobs, stats_before.total_jobs);
+    assert_eq!(stats_final.completed_jobs, stats_before.completed_jobs);
+    assert_eq!(stats_final.active_jobs, 0);
 }
 
 #[test]

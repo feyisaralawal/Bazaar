@@ -14,6 +14,7 @@ soroban-token-sdk = "21.7.7"
 [dev-dependencies]
 soroban-sdk = { version = "21.7.7", features = ["alloc", "testutils"] }
 libfuzzer-sys = "0.4"
+proptest = "1"
 
 [lints.clippy]
 unwrap_used = "deny"
@@ -49,8 +50,32 @@ required-features = ["fuzzing"]
 # do not require the nightly toolchain or libfuzzer.
 fuzzing = []
 
-# Deterministic release profile for reproducible WASM builds.
+# Deterministic, size-optimized, overflow-safe release profile for Soroban WASM.
 # Build with `cargo build --locked --release --target wasm32-unknown-unknown`.
+#
+# Why each setting is required:
+# - opt-level = "z": optimize for binary size; Soroban contracts are uploaded
+#   on-chain and charged per byte, so smaller WASM directly lowers deployment
+#   and invocation costs.
+# - lto = true: whole-program link-time optimization removes dead code across
+#   crate boundaries, further shrinking the WASM and enabling cross-crate
+#   inlining of hot paths.
+# - codegen-units = 1: single codegen unit maximizes LTO effectiveness and
+#   makes code generation deterministic across builds.
+# - debug = false: omits DWARF debug info from the WASM, keeping the artifact
+#   small and avoiding non-deterministic debug metadata.
+# - strip = "symbols": strips the symbol table from the final WASM; symbols are
+#   not needed on-chain and stripping keeps the artifact minimal.
+# - panic = "abort": Soroban has no unwinding support; aborting on panic avoids
+#   pulling in unwinding machinery and keeps the WASM small and predictable.
+# - overflow-checks = true: stats counters and totals (total_volume,
+#   avg_job_completion_time, fee math, etc.) use i128/u64 arithmetic; enabling
+#   overflow checks turns silent wrapping into a deterministic trap instead of
+#   corrupting accounting state.
+# - incremental = false: disables incremental compilation artifacts so release
+#   builds are reproducible and do not depend on local build caches.
+# - rpath = false: no runtime library search paths are embedded; irrelevant for
+#   WASM and keeps the build output clean and reproducible.
 [profile.release]
 opt-level = "z"
 lto = true

@@ -26,7 +26,7 @@ interface ErrorEntry {
   hint: string;
 }
 
-/** Codes 1-51 of the contract `Error` enum. */
+/** Codes 1-61 of the contract `Error` enum. */
 const CONTRACT_ERRORS: Record<number, ErrorEntry> = {
   1: { name: 'NotInitialized', title: 'Marketplace not initialized', hint: 'The contract has not been set up yet. Contact the marketplace operator.' },
   2: { name: 'AlreadyInitialized', title: 'Marketplace already initialized', hint: 'No action needed — the contract is already set up.' },
@@ -62,7 +62,7 @@ const CONTRACT_ERRORS: Record<number, ErrorEntry> = {
   32: { name: 'DisputeNotOpen', title: 'Dispute is not open', hint: 'This dispute has already been resolved.' },
   33: { name: 'DisputeWindowExpired', title: 'Dispute window expired', hint: 'The dispute period for this job has ended.' },
   34: { name: 'UnauthorizedResolver', title: 'Not an authorized resolver', hint: 'Only the marketplace admin can resolve disputes.' },
-  35: { name: 'InvalidToken', title: 'Invalid payment token', hint: 'Use the USDC token address configured for this network.' },
+  35: { name: 'InvalidToken', title: 'Invalid payment token', hint: 'Use a payment token from the marketplace allowlist.' },
   36: { name: 'InsufficientBalance', title: 'Insufficient USDC balance', hint: 'Add USDC to your wallet and try again.' },
   37: { name: 'TransferFailed', title: 'Token transfer failed', hint: 'Check your balance and token approval, then retry.' },
   38: { name: 'EscrowExpired', title: 'Escrow expired', hint: 'The escrow period has ended; the client may reclaim the funds.' },
@@ -79,6 +79,16 @@ const CONTRACT_ERRORS: Record<number, ErrorEntry> = {
   49: { name: 'EscrowAlreadyRefunded', title: 'Escrow already refunded', hint: 'The escrow funds have already been returned to the client.' },
   50: { name: 'InvalidDisputeEvidence', title: 'Invalid dispute evidence', hint: 'Provide a non-empty evidence link or description.' },
   51: { name: 'ContractPaused', title: 'Marketplace paused', hint: 'The marketplace is temporarily paused. Try again later.' },
+  52: { name: 'TokenNotAllowed', title: 'Payment token not allowed', hint: 'Pick a token from the marketplace allowlist, or ask the admin to add it.' },
+  53: { name: 'TokenAlreadyAllowed', title: 'Payment token already allowed', hint: 'No action needed — this token is already on the allowlist.' },
+  54: { name: 'TokenNotFound', title: 'Payment token not found', hint: 'Refresh the allowlist — this token may already have been removed.' },
+  55: { name: 'InvalidMilestones', title: 'Invalid milestones', hint: 'Provide at least one milestone with a positive amount.' },
+  56: { name: 'MilestoneSumMismatch', title: 'Milestones do not match budget', hint: 'Make sure the milestone amounts add up to the job budget.' },
+  57: { name: 'MilestoneNotFound', title: 'Milestone not found', hint: 'Refresh the job page — the milestone may have been removed.' },
+  58: { name: 'MilestoneAlreadyReleased', title: 'Milestone already released', hint: 'Funds for this milestone have already been paid out.' },
+  59: { name: 'MilestoneNotSubmitted', title: 'Milestone not submitted', hint: 'Wait for the agent to submit this milestone before approving it.' },
+  60: { name: 'MilestoneAlreadySubmitted', title: 'Milestone already submitted', hint: 'This milestone has already been submitted for review.' },
+  61: { name: 'InvalidMilestoneIndex', title: 'Invalid milestone index', hint: 'Select a milestone that exists on this job.' },
 };
 
 /** Matches `Error(Contract, #8)` and `Error(Contract, #8, ...)` SDK formats. */

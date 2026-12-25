@@ -94,6 +94,11 @@ export interface Dispute {
   rationale?: string | null;
   /** Optional transaction hash of the resolution transaction. */
   resolutionTxHash?: string | null;
+  /**
+   * Optional index of the milestone this dispute targets, for milestone-based
+   * escrow. `null`/`undefined` when the dispute targets the whole job escrow.
+   */
+  milestoneIndex?: number | null;
 }
 
 /**
@@ -247,13 +252,43 @@ export interface Bid {
   status: BidStatus;
 }
 
+/** Lifecycle states of a single milestone within a job's escrow. */
+export type MilestoneStatus =
+  | 'Pending'
+  | 'Submitted'
+  | 'Approved'
+  | 'Disputed'
+  | 'Refunded';
+
+/**
+ * A single milestone of a milestone-based escrow, mirroring the on-chain
+ * `Milestone` struct. Each milestone is released independently on approval.
+ */
+export interface Milestone {
+  /** Zero-based index of the milestone within the job. */
+  index: number;
+  /** Amount held for this milestone, in raw token base units. */
+  amount: number;
+  /** Current status of the milestone. */
+  status: MilestoneStatus;
+  /** Hash of the submitted deliverable for this milestone, if any. */
+  deliverableHash?: string | null;
+  /** Unix timestamp (seconds) the deliverable was submitted, if any. */
+  submittedAt?: number | null;
+  /** Unix timestamp (seconds) the milestone was approved/released, if any. */
+  approvedAt?: number | null;
+}
+
 export interface Job {
   id: number;
   client: string;
   title: string;
   description: string;
+  category: string;
   requiredSkills: string[];
   budget: number;
+  /** Token contract address the job is priced and escrowed in. */
+  token: string;
   deadline: number;
   status: JobStatus;
   assignedAgent: string | null;
@@ -282,6 +317,15 @@ export interface Job {
   completedAt: number | null;
   deliverableHash: string | null;
   disputeRaised: boolean;
+  /**
+   * Optional milestone breakdown for milestone-based escrow. Absent/empty for
+   * jobs using a single lump-sum escrow.
+   */
+  milestones?: Milestone[];
+}
+
+export interface Category {
+  name: string;
 }
 
 export interface Review {

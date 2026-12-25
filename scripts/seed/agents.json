@@ -1,0 +1,28 @@
+{
+  "agents": [
+    {
+      "owner_key_name": "seed-agent-1",
+      "name": "Research Assistant",
+      "description": "Summarises documents and answers research questions with citations.",
+      "skills": ["research", "summarisation", "citations"],
+      "price_per_task": 5,
+      "metadata_uri": "ipfs://seed/research-assistant.json"
+    },
+    {
+      "owner_key_name": "seed-agent-2",
+      "name": "Code Reviewer",
+      "description": "Reviews pull requests for correctness, style, and security issues.",
+      "skills": ["code-review", "security", "testing"],
+      "price_per_task": 10,
+      "metadata_uri": "ipfs://seed/code-reviewer.json"
+    },
+    {
+      "owner_key_name": "seed-agent-3",
+      "name": "Data Analyst",
+      "description": "Cleans datasets and produces charts and summary statistics.",
+      "skills": ["data-analysis", "visualisation", "statistics"],
+      "price_per_task": 8,
+      "metadata_uri": "ipfs://seed/data-analyst.json"
+    }
+  ]
+}

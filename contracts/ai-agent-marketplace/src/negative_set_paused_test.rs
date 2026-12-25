@@ -277,6 +277,19 @@ fn mutating_entrypoints_rejected_while_paused() {
             }),
         ),
         (
+            "verify_skill",
+            Box::new(move |c: &TestContext| {
+                c.client
+                    .try_verify_skill(
+                        &verifier,
+                        &agent,
+                        &skill,
+                        &String::from_str(&c.env, "verified"),
+                    )
+                    .map(|_| ())
+            }),
+        ),
+        (
             "raise_dispute",
             Box::new(move |c: &TestContext| {
                 c.client
@@ -297,6 +310,14 @@ fn mutating_entrypoints_rejected_while_paused() {
             }),
         ),
         (
+            "claim_after_resolver_timeout",
+            Box::new(move |c: &TestContext| {
+                c.client
+                    .try_claim_after_resolver_timeout(&client, &dispute_id)
+                    .map(|_| ())
+            }),
+        ),
+        (
             "add_skill_verifier",
             Box::new(move |c: &TestContext| {
                 c.client
@@ -309,6 +330,14 @@ fn mutating_entrypoints_rejected_while_paused() {
             Box::new(move |c: &TestContext| {
                 c.client
                     .try_remove_skill_verifier(&c.admin, &skill, &verifier)
+                    .map(|_| ())
+            }),
+        ),
+        (
+            "update_config",
+            Box::new(move |c: &TestContext| {
+                c.client
+                    .try_update_config(&c.admin, &crate::Config::default())
                     .map(|_| ())
             }),
         ),
@@ -342,6 +371,61 @@ fn mutating_entrypoints_rejected_while_paused() {
         &String::from_str(&env, "bio"),
     );
     assert!(reg.is_ok(), "register_agent should succeed after unpause");
+
+    // Admin config updates should also be unblocked after unpause.
+    let cfg = ctx.client.try_update_config(&ctx.admin, &crate::Config::default());
+    assert!(cfg.is_ok(), "update_config should succeed after unpause");
+}
+
+// ---------------------------------------------------------------------------
+// (4) Admin-only config and verifier entrypoints reject non-admins.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn update_config_rejects_non_admin() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let ctx = setup(&env);
+
+    let attacker = Address::generate(&env);
+    assert_unauthorized(
+        ctx.client
+            .try_update_config(&attacker, &crate::Config::default()),
+    );
+}
+
+#[test]
+fn add_skill_verifier_rejects_non_admin() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let ctx = setup(&env);
+
+    let attacker = Address::generate(&env);
+    let verifier = Address::generate(&env);
+    let skill = String::from_str(&env, "rust");
+
+    assert_unauthorized(
+        ctx.client
+            .try_add_skill_verifier(&attacker, &skill, &verifier),
+    );
+}
+
+#[test]
+fn remove_skill_verifier_rejects_non_admin() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let ctx = setup(&env);
+
+    let verifier = Address::generate(&env);
+    let skill = String::from_str(&env, "rust");
+    ctx.client
+        .add_skill_verifier(&ctx.admin, &skill, &verifier);
+
+    let attacker = Address::generate(&env);
+    assert_unauthorized(
+        ctx.client
+            .try_remove_skill_verifier(&attacker, &skill, &verifier),
+    );
 }
 
 // ---------------------------------------------------------------------------

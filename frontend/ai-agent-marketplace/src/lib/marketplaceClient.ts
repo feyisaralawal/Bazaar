@@ -111,11 +111,13 @@ export type SendFn = (
 const u32 = (n: number): xdr.ScVal => nativeToScVal(n, { type: 'u32' });
 const u64 = (n: number | bigint): xdr.ScVal =>
   nativeToScVal(BigInt(n), { type: 'u64' });
+const u32 = (n: number): xdr.ScVal => nativeToScVal(n, { type: 'u32' });
 const i128 = (n: number | bigint | string): xdr.ScVal =>
   nativeToScVal(BigInt(n), { type: 'i128' });
 const addr = (a: string): xdr.ScVal => nativeToScVal(a, { type: 'address' });
 const str = (s: string): xdr.ScVal => nativeToScVal(s, { type: 'string' });
 const strVec = (arr: string[]): xdr.ScVal => nativeToScVal(arr, { type: 'vec<string>' });
+const addrVec = (arr: string[]): xdr.ScVal => nativeToScVal(arr, { type: 'vec' });
 const bytes32 = (b: Uint8Array): xdr.ScVal => nativeToScVal(b, { type: 'bytes' });
 const bool = (b: boolean): xdr.ScVal => nativeToScVal(b, { type: 'bool' });
 
@@ -282,6 +284,9 @@ const CONTRACT_ERROR_NAMES: Record<number, string> = {
   53: 'AddressBlocked',
   54: 'InvalidResolution',
   55: 'InvalidSplit',
+  62: 'InvalidCategory',
+  63: 'CategoryNotFound',
+  64: 'CategoryAlreadyExists',
 };
 
 /** Human-readable text for each contract `Error` variant. */
@@ -342,6 +347,9 @@ const CONTRACT_ERROR_MESSAGES: Record<string, string> = {
   AddressBlocked: 'This wallet address is blocked by compliance policy.',
   InvalidResolution: 'The dispute resolution is invalid.',
   InvalidSplit: 'The split percentage is invalid (must be between 0 and 100).',
+  InvalidCategory: 'Choose a valid job category.',
+  CategoryNotFound: 'This job category is not available.',
+  CategoryAlreadyExists: 'This category already exists.',
 };
 
 /** Readable message for a contract `Error` variant name or numeric code. */
@@ -400,6 +408,7 @@ function mapJob(raw: Native): Job {
     client: toStr(raw.client),
     title: toStr(raw.title),
     description: toStr(raw.description),
+    category: toStr(raw.category),
     requiredSkills: toStringArray(raw.required_skills),
     budget: toNum(raw.budget),
     deadline: toNum(raw.deadline),
@@ -741,6 +750,11 @@ export function formatTokenAmount(
 }
 
 // ── client ─────────────────────────────────────────────────────────────────────
+export interface MarketplaceConfig {
+  minJobBudget: number;
+  maxJobBudget: number;
+}
+
 export class MarketplaceClient {
   constructor(
     private invokeContract: InvokeFn,
@@ -790,16 +804,19 @@ export class MarketplaceClient {
   async postJob(
     publicKey: string,
     signTransaction: SignFn,
-    params: { title: string; description: string; requiredSkills: string[]; budget: number | bigint; deadlineDays: number },
+    params: { title: string; description: string; category: string; requiredSkills: string[]; budget: number | bigint; deadlineDays: number },
   ): Promise<number> {
     const raw = await this.send(
-      'post_job', publicKey, signTransaction,
+      'post_job_with_category', publicKey, signTransaction,
       addr(publicKey),
       str(params.title),
       str(params.description),
+      str(params.category),
       strVec(params.requiredSkills),
       i128(params.budget),
       u64(params.deadlineDays),
+      nativeToScVal([], { type: 'vec<address>' }),
+      u32(0),
     );
     return toNum(unwrapResult(raw));
   }
@@ -857,6 +874,28 @@ export class MarketplaceClient {
   async cancelJob(publicKey: string, signTransaction: SignFn, jobId: number): Promise<void> {
     const raw = await this.send(
       'cancel_job', publicKey, signTransaction, addr(publicKey), u64(jobId),
+    );
+    unwrapResult(raw);
+  }
+
+  async addCategory(
+    publicKey: string,
+    signTransaction: SignFn,
+    category: string,
+  ): Promise<void> {
+    const raw = await this.send(
+      'add_category', publicKey, signTransaction, addr(publicKey), str(category),
+    );
+    unwrapResult(raw);
+  }
+
+  async removeCategory(
+    publicKey: string,
+    signTransaction: SignFn,
+    category: string,
+  ): Promise<void> {
+    const raw = await this.send(
+      'remove_category', publicKey, signTransaction, addr(publicKey), str(category),
     );
     unwrapResult(raw);
   }
@@ -1167,6 +1206,14 @@ export class MarketplaceClient {
   }
 
   // ── single-record getters (Result<T, Error>) ──────────────────────────────
+  async getConfig(): Promise<MarketplaceConfig> {
+    const raw = unwrapResult(await this.call('get_config'));
+    return {
+      minJobBudget: toNum(raw.min_job_budget),
+      maxJobBudget: toNum(raw.max_job_budget),
+    };
+  }
+
   async getAgent(agentId: number): Promise<Agent> {
     return mapAgent(unwrapResult(await this.call('get_agent', u64(agentId))));
   }
@@ -1205,6 +1252,12 @@ export class MarketplaceClient {
     return Array.isArray(v) ? (v as Native[]).map(mapJob) : [];
   }
 
+  async getCategories(): Promise<Category[]> {
+    const raw = await this.call('get_categories');
+    if (!Array.isArray(raw)) return [];
+    return (raw as Native[]).map((category) => ({ name: toStr(category.name) }));
+  }
+
   // ── paginated id indexes (Vec<u64>) ────────────────────────────────────────
   // Each accepts `offset`/`limit` and forwards them as trailing u64 args so the
   // contract returns a bounded slice instead of the full stored Vec.
@@ -1217,6 +1270,12 @@ export class MarketplaceClient {
   async getJobsByAgent(agent: string, offset: number, limit: number): Promise<number[]> {
     return toIdArray(
       await this.call('get_jobs_by_agent', addr(agent), u64(offset), u64(limit)),
+    );
+  }
+
+  async getJobsByCategory(category: string, offset: number, limit: number): Promise<number[]> {
+    return toIdArray(
+      await this.call('get_jobs_by_category', str(category), u64(offset), u64(limit)),
     );
   }
 

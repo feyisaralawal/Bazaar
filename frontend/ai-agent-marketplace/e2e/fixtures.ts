@@ -1,5 +1,5 @@
 import type { Page } from '@playwright/test';
-import type { Agent, Job, PlatformStats } from '../src/lib/types';
+import type { Agent, Category, Job, PlatformStats } from '../src/lib/types';
 
 /**
  * Deterministic Soroban contract fixtures used by the Playwright e2e suite.
@@ -74,6 +74,7 @@ export const jobs: Job[] = [
     client: 'GA2CZ5K7PE4M9XQ1RT8VW3S6Y7Z8A9B0C1D2E3F4G5H6I7J8K9L0M1',
     title: 'Build a fraud detection ML model',
     description: 'Need an ML expert to build a fraud detection pipeline in Python.',
+    category: 'AI/ML',
     requiredSkills: ['python', 'machine-learning'],
     budget: 500000000,
     deadline: nowSeconds() + 30 * 86400,
@@ -91,6 +92,7 @@ export const jobs: Job[] = [
     client: 'GC4EB7M9RG6O0ZS3TV1XY5U8A9B0C1D2E3F4G5H6I7J8K9L0M1N2O3',
     title: 'Audit a Soroban DeFi vault',
     description: 'Security review of a Soroban lending vault written in Rust.',
+    category: 'Blockchain',
     requiredSkills: ['rust', 'soroban'],
     budget: 800000000,
     deadline: nowSeconds() + 21 * 86400,
@@ -103,6 +105,15 @@ export const jobs: Job[] = [
     deliverableHash: null,
     disputeRaised: false,
   },
+];
+
+export const categories: Category[] = [
+  { name: 'AI/ML' },
+  { name: 'Web Development' },
+  { name: 'Blockchain' },
+  { name: 'Data Science' },
+  { name: 'Finance' },
+  { name: 'Other' },
 ];
 
 export const stats: PlatformStats = {
@@ -122,7 +133,7 @@ export const stats: PlatformStats = {
  * boundary.
  */
 export function mockClientInitScript(): string {
-  const data = JSON.stringify({ agents, jobs, stats });
+  const data = JSON.stringify({ agents, jobs, stats, categories });
   return `(function () {
   var data = ${data};
   var findById = function (arr, id) {
@@ -131,7 +142,16 @@ export function mockClientInitScript(): string {
   window.__E2E_MARKETPLACE_CLIENT__ = {
     getAllAgents: function () { return Promise.resolve(data.agents); },
     getAllJobs: function () { return Promise.resolve(data.jobs); },
+    getCategories: function () { return Promise.resolve(data.categories); },
     getPlatformStats: function () { return Promise.resolve(data.stats); },
+    getJobsByCategory: function (category, offset, limit) {
+      return Promise.resolve(
+        data.jobs
+          .filter(function (j) { return j.category === category && j.status === 'Open'; })
+          .slice(offset, offset + limit)
+          .map(function (j) { return j.id; })
+      );
+    },
     getAgentsBySkill: function (skill) {
       return Promise.resolve(
         data.agents

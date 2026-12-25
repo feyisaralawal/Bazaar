@@ -24,6 +24,9 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
+  # Maximum allowed size (in bytes) of the optimised contract WASM.
+  # Soroban enforces a 64KB (65536 byte) limit for deployed contracts.
+  WASM_SIZE_BUDGET_BYTES: 65536
 
 jobs:
   # ========== SHELL SCRIPTS ==========
@@ -74,7 +77,13 @@ jobs:
           RUSTDOCFLAGS: "-D warnings"
 
       - name: Build
-        run: cargo build --target wasm32-unknown-unknown --release
+        run: |
+          cargo build --target wasm32-unknown-unknown --release
+          SIZE=$(wc -c < target/wasm32-unknown-unknown/release/ai_agent_marketplace.wasm)
+          echo "Release WASM size: $((SIZE / 1024)) KB ($SIZE bytes)"
+          if [ "$SIZE" -gt 1000000 ]; then
+            echo "::warning::WASM exceeds 1MB"
+          fi
         
       - name: Test
         run: cargo test --all
@@ -96,6 +105,15 @@ jobs:
           cargo test --all skill_verifier
           cargo test --all set_paused
           cargo test --all ttl
+
+      # Regression coverage for the skill-to-agent index staying in sync when
+      # an agent updates its skills (#55) and the end-to-end happy path with
+      # fee accounting (#59). Run explicitly so a regression fails CI even if
+      # test filtering elsewhere changes.
+      - name: Test skill index sync & lifecycle suites
+        run: |
+          cargo test --all update_agent
+          cargo test --all lifecycle
 
       # Fails if any entrypoint exceeds 70% of the mainnet CPU or memory
       # limits (see docs/BUDGETS.md).
@@ -200,13 +218,31 @@ jobs:
           sha256sum ai_agent_marketplace.opt.wasm | tee ai_agent_marketplace.opt.wasm.sha256
           echo "sha256=$(cut -d' ' -f1 ai_agent_marketplace.opt.wasm.sha256)" >> $GITHUB_OUTPUT
 
-      - name: Check size
+      - name: Check size against budget
+        env:
+          WASM_PATH: target/wasm32-unknown-unknown/release/ai_agent_marketplace.opt.wasm
+          BUDGET: ${{ env.WASM_SIZE_BUDGET_BYTES }}
         run: |
-          SIZE=$(wc -c < target/wasm32-unknown-unknown/release/ai_agent_marketplace.opt.wasm)
-          echo "WASM size: $((SIZE / 1024)) KB"
-          if [ $SIZE -gt 1000000 ]; then
-            echo "::warning::WASM exceeds 1MB"
+          SIZE=$(wc -c < "$WASM_PATH")
+          BUDGET=${BUDGET:-65536}
+          PCT=$(( SIZE * 100 / BUDGET ))
+          echo "WASM size: ${SIZE} bytes ($((SIZE / 1024)) KB), budget: ${BUDGET} bytes ($((BUDGET / 1024)) KB), used: ${PCT}%"
+          {
+            echo "### Contract WASM size"
+            echo ""
+            echo "| Metric | Value |"
+            echo "| --- | --- |"
+            echo "| Optimised WASM size | ${SIZE} bytes ($((SIZE / 1024)) KB) |"
+            echo "| Budget | ${BUDGET} bytes ($((BUDGET / 1024)) KB) |"
+            echo "| Budget used | ${PCT}% |"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$SIZE" -gt "$BUDGET" ]; then
+            echo "::error::WASM size ${SIZE} bytes exceeds budget of ${BUDGET} bytes"
+            echo "**FAILED:** WASM exceeds the configured size budget." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
           fi
+          echo "WASM size is within the configured budget."
 
       - name: Upload WASM artifact
         uses: actions/upload-artifact@v4

@@ -16,6 +16,8 @@ fn post_job_insufficient_budget() {
         &Vec::from_array(&e, [String::from_str(&e, "nlp")]),
         &1,
         &7,
+        &usdc,
+        &Vec::new(&e),
     );
     assert_eq!(r, Err(Ok(Error::InsufficientBudget)));
 }
@@ -34,6 +36,8 @@ fn post_job_invalid_deadline() {
         &Vec::from_array(&e, [String::from_str(&e, "nlp")]),
         &10_000_000,
         &0,
+        &usdc,
+        &Vec::new(&e),
     );
     assert_eq!(r, Err(Ok(Error::InvalidDeadline)));
 }
@@ -52,6 +56,8 @@ fn post_job_zero_budget_rejected() {
         &Vec::from_array(&e, [String::from_str(&e, "nlp")]),
         &0,
         &7,
+        &usdc,
+        &Vec::new(&e),
     );
     assert_eq!(r, Err(Ok(Error::InsufficientBudget)));
 }
@@ -70,6 +76,8 @@ fn post_job_fails_without_client_auth() {
         &Vec::from_array(&e, [String::from_str(&e, "nlp")]),
         &10_000_000,
         &7,
+        &usdc,
+        &Vec::new(&e),
     );
     assert!(r.is_err());
 }
@@ -90,6 +98,8 @@ fn post_job_fails_with_wrong_signer() {
         &Vec::from_array(&e, [String::from_str(&e, "nlp")]),
         &10_000_000,
         &7,
+        &usdc,
+        &Vec::new(&e),
     );
     assert!(r.is_err());
 }
@@ -115,6 +125,8 @@ fn post_job_rejects_non_canonical_skill_when_taxonomy_enforced() {
         &Vec::from_array(&e, [String::from_str(&e, "not-a-skill")]),
         &10_000_000,
         &7,
+        &usdc,
+        &Vec::new(&e),
     );
     assert_eq!(r, Err(Ok(Error::InvalidSkill)));
 }
@@ -140,6 +152,8 @@ fn post_job_accepts_canonical_skill_when_taxonomy_enforced() {
         &Vec::from_array(&e, [String::from_str(&e, "rust")]),
         &10_000_000,
         &7,
+        &usdc,
+        &Vec::new(&e),
     );
     assert!(r.is_ok());
 }
@@ -165,6 +179,52 @@ fn post_job_accepts_alias_skill_when_taxonomy_enforced() {
         &Vec::from_array(&e, [String::from_str(&e, "rustlang")]),
         &10_000_000,
         &7,
+        &usdc,
+        &Vec::new(&e),
     );
     assert!(r.is_ok());
+}
+
+#[test]
+fn post_job_rejects_token_not_on_allowlist() {
+    let e = Env::default();
+    e.mock_all_auths();
+    let admin = Address::generate(&e);
+    let client = Address::generate(&e);
+    let usdc = test_support::token(&e);
+    let other_token = test_support::token(&e);
+    let m = test_support::init_client(&e, &admin, &usdc);
+    let r = m.try_post_job(
+        &client,
+        &String::from_str(&e, "t"),
+        &String::from_str(&e, "d"),
+        &Vec::from_array(&e, [String::from_str(&e, "nlp")]),
+        &10_000_000,
+        &7,
+        &other_token,
+        &Vec::new(&e),
+    );
+    assert_eq!(r, Err(Ok(Error::InvalidToken)));
+}
+
+#[test]
+fn post_job_rejects_milestones_not_summing_to_budget() {
+    let e = Env::default();
+    e.mock_all_auths();
+    let admin = Address::generate(&e);
+    let client = Address::generate(&e);
+    let usdc = test_support::token(&e);
+    let m = test_support::init_client(&e, &admin, &usdc);
+    let milestones = Vec::from_array(&e, [3_000_000i128, 3_000_000i128]);
+    let r = m.try_post_job(
+        &client,
+        &String::from_str(&e, "t"),
+        &String::from_str(&e, "d"),
+        &Vec::from_array(&e, [String::from_str(&e, "nlp")]),
+        &10_000_000,
+        &7,
+        &usdc,
+        &milestones,
+    );
+    assert!(r.is_err());
 }

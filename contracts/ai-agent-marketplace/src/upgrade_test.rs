@@ -242,15 +242,23 @@ fn test_upgrade_preserves_all_getters_and_migration_is_idempotent() {
         "getters must return identical data after upgrade"
     );
 
+    // The version getter must report the current contract version.
+    assert_eq!(
+        client.version(),
+        crate::CONTRACT_VERSION,
+        "version() must return CONTRACT_VERSION"
+    );
+    assert_eq!(crate::CONTRACT_VERSION, 1);
+
     // Invoke the migration hook twice; the second call must be a no-op.
-    client.migrate();
+    client.migrate(&1);
     let after_first_migrate = capture_snapshot(&client, &env);
     assert_eq!(
         after_upgrade, after_first_migrate,
         "first migration must not alter observable state"
     );
 
-    client.migrate();
+    client.migrate(&1);
     let after_second_migrate = capture_snapshot(&client, &env);
     assert_eq!(
         after_first_migrate, after_second_migrate,
@@ -282,14 +290,62 @@ fn test_migration_hook_is_idempotent_on_fresh_state() {
 
     let baseline = capture_snapshot(&client, &env);
 
-    client.migrate();
+    assert_eq!(
+        client.version(),
+        crate::CONTRACT_VERSION,
+        "version() must return CONTRACT_VERSION"
+    );
+
+    client.migrate(&1);
     let after_first = capture_snapshot(&client, &env);
     assert_eq!(baseline, after_first, "first migrate must be a no-op");
 
-    client.migrate();
+    client.migrate(&1);
     let after_second = capture_snapshot(&client, &env);
     assert_eq!(
         after_first, after_second,
         "second migrate must be a no-op (idempotent)"
     );
+}
+
+#[test]
+fn test_migrate_is_admin_only() {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().set_timestamp(1_700_000_000);
+
+    let admin = Address::generate(&env);
+    let token = Address::generate(&env);
+
+    let contract_id = env.register_contract(None, AiAgentMarketplace);
+    let client = AiAgentMarketplaceClient::new(&env, &contract_id);
+
+    let config = Config {
+        admin: admin.clone(),
+        fee_bps: 100,
+        min_job_budget: 500,
+        max_job_budget: 500_000,
+        dispute_window: 43_200,
+        token: token.clone(),
+    };
+    client.initialize(&config);
+
+    // A non-admin caller must be rejected.
+    let outsider = Address::generate(&env);
+    let result = client
+        .mock_auths(&[soroban_sdk::testutils::MockAuth {
+            address: &outsider,
+            invoke: &soroban_sdk::testutils::MockAuthInvoke {
+                contract: &contract_id,
+                fn_name: "migrate",
+                args: (1u32,).into_val(&env),
+                sub_invokes: &[],
+            },
+        }])
+        .try_migrate(&1);
+    assert!(result.is_err(), "non-admin migrate must be rejected");
+
+    // The admin can still migrate afterwards.
+    client.migrate(&1);
+    assert_eq!(client.version(), crate::CONTRACT_VERSION);
 }
