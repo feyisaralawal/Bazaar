@@ -30,7 +30,7 @@ fn raise_dispute_twice_returns_already_disputed() {
     let (client, escrow_id, _agent, client_addr) = setup_dispute(&env);
 
     let result = client.try_raise_dispute(&escrow_id, &client_addr, &soroban_sdk::String::from_str(&env, "second"));
-    assert_eq!(result, Err(Ok(crate::errors::Error::AlreadyDisputed)));
+    assert_eq!(result, Err(Ok(crate::Error::AlreadyDisputed)));
 }
 
 #[test]
@@ -45,7 +45,7 @@ fn raise_dispute_after_window_returns_dispute_window_expired() {
     });
 
     let result = client.try_raise_dispute(&escrow_id, &client_addr, &soroban_sdk::String::from_str(&env, "late"));
-    assert_eq!(result, Err(Ok(crate::errors::Error::DisputeWindowExpired)));
+    assert_eq!(result, Err(Ok(crate::Error::DisputeWindowExpired)));
 }
 
 #[test]
@@ -61,7 +61,7 @@ fn resolve_dispute_unauthorized_resolver_returns_error() {
         &stranger,
         &DisputeResolution::WinnerTakeAll { winner: crate::dispute::DisputeParty::Client },
     );
-    assert_eq!(result, Err(Ok(crate::errors::Error::UnauthorizedResolver)));
+    assert_eq!(result, Err(Ok(crate::Error::UnauthorizedResolver)));
 }
 
 #[test]
@@ -83,7 +83,7 @@ fn resolve_dispute_twice_returns_dispute_resolved() {
         &resolver,
         &DisputeResolution::WinnerTakeAll { winner: crate::dispute::DisputeParty::Agent },
     );
-    assert_eq!(result, Err(Ok(crate::errors::Error::DisputeResolved)));
+    assert_eq!(result, Err(Ok(crate::Error::DisputeResolved)));
 }
 
 #[test]

@@ -50,8 +50,19 @@ pub fn setup(e: &Env) -> (AiAgentMarketplaceClient<'_>, Address, Address) {
 }
 
 /// Registers the marketplace contract and initializes it with default config,
-/// using the supplied admin and token.
+/// using the supplied admin and token. The admin also acts as the treasury.
 pub fn init_client(e: &Env, admin: &Address, usdc: &Address) -> AiAgentMarketplaceClient<'_> {
+    init_client_with_treasury(e, admin, admin, usdc)
+}
+
+/// Registers the marketplace contract and initializes it with default config,
+/// using the supplied admin, treasury and token.
+pub fn init_client_with_treasury(
+    e: &Env,
+    admin: &Address,
+    treasury: &Address,
+    usdc: &Address,
+) -> AiAgentMarketplaceClient<'_> {
     let id = e.register_contract(None, AiAgentMarketplace);
     let client = AiAgentMarketplaceClient::new(e, &id);
     client
@@ -69,14 +80,109 @@ pub fn init_client(e: &Env, admin: &Address, usdc: &Address) -> AiAgentMarketpla
             &DEFAULT_ESCROW_EXPIRY_DAYS,
             &Vec::new(e),
             &DEFAULT_REQUIRE_SKILL_VERIFICATION,
-            &DEFAULT_REQUIRE_CANONICAL_SKILLS,
-            &DEFAULT_BOND_REQUIRED_ABOVE,
-            &DEFAULT_BOND_COOLDOWN_SECONDS,
-            &DEFAULT_SLASH_RATIO_BPS,
-            &DEFAULT_RESOLVER_STAKE,
         )
         .expect("initialize");
+    // `initialize` only takes the "core" config; treasury, canonical-skill
+    // enforcement, and bond/resolver policy are configured via their own
+    // setters afterward (DEFAULT_REQUIRE_CANONICAL_SKILLS matches
+    // `initialize`'s own hard-coded default, so no setter call is needed for
+    // that one).
+    if treasury != admin {
+        set_treasury(&client, admin, treasury);
+    }
     client
+        .set_bond_config(
+            admin,
+            &DEFAULT_BOND_REQUIRED_ABOVE,
+            &DEFAULT_SLASH_RATIO_BPS,
+            &DEFAULT_BOND_COOLDOWN_SECONDS,
+        )
+        .expect("set_bond_config");
+    client
+        .set_resolver_min_stake(admin, &DEFAULT_RESOLVER_STAKE)
+        .expect("set_resolver_min_stake");
+    client
+}
+
+/// Updates the config's treasury address as admin.
+pub fn set_treasury(
+    client: &AiAgentMarketplaceClient<'_>,
+    admin: &Address,
+    treasury: &Address,
+) {
+    let mut config = client.get_config();
+    config.treasury = treasury.clone();
+    client.update_config(admin, &config).expect("update_config");
+}
+
+/// Withdraws accrued fees to `treasury` as admin.
+pub fn withdraw_fees(
+    client: &AiAgentMarketplaceClient<'_>,
+    admin: &Address,
+    treasury: &Address,
+    amount: i128,
+) {
+    client
+        .withdraw_fees(admin, treasury, &amount)
+        .expect("withdraw_fees");
+}
+
+/// Proposes a transfer of `agent`'s ownership to `new_owner` as the current owner.
+pub fn propose_agent_transfer(
+    client: &AiAgentMarketplaceClient<'_>,
+    agent: &Address,
+    new_owner: &Address,
+) {
+    client
+        .propose_agent_transfer(agent, new_owner)
+        .expect("propose_agent_transfer");
+}
+
+/// Accepts a pending ownership transfer of `agent` as `new_owner`.
+pub fn accept_agent_transfer(
+    client: &AiAgentMarketplaceClient<'_>,
+    agent: &Address,
+    new_owner: &Address,
+) {
+    client
+        .accept_agent_transfer(agent, new_owner)
+        .expect("accept_agent_transfer");
+}
+
+/// Suspends `agent` as admin with the given reason hash.
+pub fn suspend_agent(
+    e: &Env,
+    client: &AiAgentMarketplaceClient<'_>,
+    admin: &Address,
+    agent: &Address,
+    reason: &str,
+) {
+    client
+        .suspend_agent(admin, agent, &String::from_str(e, reason))
+        .expect("suspend_agent");
+}
+
+/// Lifts a suspension on `agent` as admin.
+pub fn unsuspend_agent(
+    client: &AiAgentMarketplaceClient<'_>,
+    admin: &Address,
+    agent: &Address,
+) {
+    client
+        .unsuspend_agent(admin, agent)
+        .expect("unsuspend_agent");
+}
+
+/// Updates an agent's metadata URI as the agent itself.
+pub fn update_agent_metadata(
+    e: &Env,
+    client: &AiAgentMarketplaceClient<'_>,
+    agent: &Address,
+    uri: &str,
+) {
+    client
+        .update_agent_metadata(agent, &String::from_str(e, uri))
+        .expect("update_agent_metadata");
 }
 
 /// Deposits `amount` of `usdc` as a bond for `agent`.
@@ -298,13 +404,6 @@ pub struct StateSnapshot {
     pub agents: Vec<super::Agent>,
     pub reviews: Vec<super::Review>,
     pub claimables: Vec<(Address, i128)>,
-    pub denylist: Vec<Address>,
-    pub paused: bool,
-    pub bonds: Vec<(Address, i128)>,
-    pub resolver_stakes: Vec<(Address, i128)>,
-}
->>>>>>> SEARCH
-=======
     pub denylist: Vec<Address>,
     pub paused: bool,
     pub bonds: Vec<(Address, i128)>,

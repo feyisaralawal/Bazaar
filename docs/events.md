@@ -52,10 +52,35 @@ Each row lists the event's topic symbol, the full topic tuple layout, and the pa
 
 | Event | Topics `(symbol, id[, address])` | Data payload |
 |-------|----------------------------------|--------------|
-| `agent_reg` | `(agent_reg, agent_id, agent_address)` | `(agent_id, metadata, capabilities)` |
-| `agent_upd` | `(agent_upd, agent_id, agent_address)` | `(agent_id, updated_fields)` |
-| `agent_deact` | `(agent_deact, agent_id, agent_address)` | `(agent_id, reason)` |
-| `agent_react` | `(agent_react, agent_id, agent_address)` | `(agent_id)` |
+| `agent_reg` | `(agent_reg, agent_id, agent_address)` | agent registration details (metadata, capabilities, etc.) |
+| `agent_upd` | `(agent_upd, agent_id, agent_address)` | updated agent fields |
+| `agent_uri` | `(agent_uri, agent_id, agent_address)` | new metadata URI hash (constant size) |
+| `agent_deact` | `(agent_deact, agent_id, agent_address)` | deactivation reason/details |
+| `agent_react` | `(agent_react, agent_id, agent_address)` | reactivation details |
+| `agent_xfer_p` | `(agent_xfer_p, agent_id, agent_address)` | proposed new owner address |
+| `agent_xfer_a` | `(agent_xfer_a, agent_id, agent_address)` | accepted new owner address |
+| `agent_susp` | `(agent_susp, agent_id, agent_address)` | reason hash (constant size) |
+| `agent_unsusp` | `(agent_unsusp, agent_id, agent_address)` | unsuspension details |
+
+#### `agent_uri` semantics
+
+- **Owner only.** Only the agent's current owner may update its metadata URI. A non-owner caller is rejected with an authorization error and no event is emitted.
+- **Length-bounded.** The submitted URI is length-bounded; an over-long URI is rejected and no event is emitted.
+- **Payload.** The data payload carries only the hash of the new URI, so the payload size is constant regardless of URI length. The full URI is stored on the agent record and can be read from contract storage.
+- **Staleness detection.** Frontends can watch `agent_uri` for an agent id to detect that cached profile/portfolio metadata is stale and should be re-fetched.
+
+#### `agent_xfer_p` / `agent_xfer_a` semantics
+
+- **Two-step transfer.** Ownership rotation is a two-step handshake: the current owner proposes a new owner address (`agent_xfer_p`), and the proposed address accepts (`agent_xfer_a`). Until acceptance, the current owner remains the owner.
+- **Owner only (propose).** Only the current owner may propose a transfer; a non-owner caller is rejected and no event is emitted.
+- **Acceptance.** Only the proposed address may accept. On acceptance, reputation, stats and indexes move to the new owner, active jobs continue under the new owner, and the one-agent-per-wallet rule is enforced (acceptance fails if the new owner already owns an agent).
+- **Events.** A successful proposal emits a single `agent_xfer_p` event with topics `(agent_xfer_p, agent_id, agent_address)`; a successful acceptance emits a single `agent_xfer_a` event with topics `(agent_xfer_a, agent_id, agent_address)`.
+
+#### `agent_susp` / `agent_unsusp` semantics
+
+- **Admin only.** Only the contract admin may suspend or unsuspend an agent. A non-admin caller is rejected with an authorization error and no event is emitted.
+- **Suspension.** `suspend_agent(admin, agent_id, reason_hash)` records the reason hash on the agent and emits a single `agent_susp` event with topics `(agent_susp, agent_id, agent_address)`. Suspended agents cannot bid or accept new work; in-flight jobs may finish or be refunded per the documented policy.
+- **Unsuspension.** `unsuspend_agent` clears the suspension and emits a single `agent_unsusp` event with topics `(agent_unsusp, agent_id, agent_address)`.
 
 ### Skill Verifier Admin Events
 
@@ -150,6 +175,18 @@ Each row lists the event's topic symbol, the full topic tuple layout, and the pa
 - **Trigger.** `resolve_dispute` slashes the agent's bond when the dispute is resolved in the client's favour. The slash ratio is bounded by the configured minimum and maximum slash ratio.
 - **Beneficiary.** The slashed portion is transferred to the client; the remainder stays in the agent's bond balance.
 - **Success.** On success, a single `bond_slash` event is emitted with topics `(bond_slash, agent_id, client_address)`.
+
+### Fee Events
+
+| Event | Topics `(symbol, id[, address])` | Data payload |
+|-------|----------------------------------|--------------|
+| `fee_wd` | `(fee_wd, treasury_address)` | withdrawn amount |
+
+#### `fee_wd` semantics
+
+- **Treasury routing.** Platform fees accumulate in the contract and are routed to the dedicated `treasury` address configured in `Config` (settable by the admin via `update_config`), so the treasury does not need admin rights.
+- **Withdrawal.** `withdraw_fees(treasury, amount)` moves accumulated fees out to the treasury address. A caller that is not authorised is rejected, and a withdrawal exceeding the accumulated fee balance is rejected; in both cases no event is emitted.
+- **Event.** Every successful withdrawal emits a single `fee_wd` event with topics `(fee_wd, treasury_address)` and the withdrawn amount in the data payload.
 
 ### Dispute Events
 

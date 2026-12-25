@@ -9,7 +9,7 @@ use soroban_sdk::testutils::Ledger;
 use soroban_sdk::{Address, Env, String, Vec};
 
 use crate::test_support::{self, TestSetup};
-use crate::types::{JobStatus, PlatformStats};
+use crate::{JobStatus, PlatformStats};
 
 /// Default TTL used by the contract for persistent entries (see docs/MAINNET.md).
 const DEFAULT_TTL: u32 = 100_000;

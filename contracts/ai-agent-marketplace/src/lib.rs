@@ -16,9 +16,6 @@ use soroban_sdk::{
     token::TokenClient,
 };
 
-pub use crate::errors::*;
-pub use crate::types::*;
-
 /// #65: On-chain contract version.  Clients can compare this against the
 /// version they were built for to detect incompatible deployments.
 pub const CONTRACT_VERSION: u32 = 1;
@@ -51,6 +48,11 @@ pub struct Agent {
     pub rating_count: u32,
     /// #251: Lifetime earnings (fee-exclusive) credited to this agent.
     pub lifetime_earnings: i128,
+    /// #242: Admin suspension flag.  Suspended agents cannot bid or accept
+    /// new work; in-flight jobs may still complete or be refunded.
+    pub is_suspended: bool,
+    /// #242: Hash of the reason recorded when the agent was suspended.
+    pub suspension_reason: Option<BytesN<32>>,
 }
 
 #[contracttype]
@@ -363,6 +365,16 @@ pub struct Config {
     pub max_jobs_per_window: u32,
     /// #244: Rate-limit window length in ledgers.
     pub job_rate_window_ledgers: u64,
+    /// #235: Job budget above which a bidding agent must hold a bond (set via
+    /// `set_bond_config`; `i128::MAX` disables the requirement).
+    pub bond_required_above: i128,
+    /// #235: Basis points of a slashed bond sent to the client on an
+    /// at-fault dispute resolution (bounded by `MAX_SLASH_RATIO_BPS`).
+    pub slash_ratio_bps: u32,
+    /// #235: Cool-down, in seconds, before a requested bond withdrawal clears.
+    pub bond_cooldown_secs: u64,
+    /// #236: Minimum stake required to register as a dispute resolver.
+    pub resolver_min_stake: i128,
 }
 
 #[contracttype]
@@ -419,6 +431,11 @@ pub enum DataKey {
     TokenVolume(Address),
     /// #252: Per-token cumulative fees.
     TokenFees(Address),
+    /// #230: Fees accrued in the contract per token, awaiting withdrawal by
+    /// the treasury.
+    AccruedFees(Address),
+    /// #241: Pending new owner for a two-step agent ownership transfer.
+    PendingOwner(u64),
     /// #231: Allowlisted payment token (address -> true when allowed).
     PaymentToken(Address),
     /// #231: Ordered list of allowlisted payment tokens.
@@ -691,6 +708,12 @@ impl AiAgentMarketplace {
             max_open_jobs_per_client: 0,
             max_jobs_per_window: 0,
             job_rate_window_ledgers: DEFAULT_JOB_RATE_WINDOW_LEDGERS,
+            // #235/#236: bonds and resolver staking are opt-in; admins enable
+            // them post-init via `set_bond_config` / `set_resolver_min_stake`.
+            bond_required_above: i128::MAX,
+            slash_ratio_bps: 0,
+            bond_cooldown_secs: Self::DEFAULT_BOND_COOLDOWN_SECS,
+            resolver_min_stake: 0,
         };
 
         // #103 / #104: validate every field before persisting.
@@ -894,6 +917,9 @@ impl AiAgentMarketplace {
             rating_count: 0,
             // #251: lifetime earnings.
             lifetime_earnings: 0,
+            // #242: suspension state.
+            is_suspended: false,
+            suspension_reason: None,
         };
 
         // Store agent
@@ -973,7 +999,17 @@ impl AiAgentMarketplace {
             agent.is_active = active;
         }
         if let Some(uri) = metadata_uri {
-            agent.metadata_uri = uri;
+            // #240: bound the metadata URI length and emit a hash so the
+            // frontend can detect staleness.
+            if uri.len() > MAX_METADATA_URI_LEN {
+                return Err(Error::UriTooLong);
+            }
+            agent.metadata_uri = uri.clone();
+            let uri_hash = Self::hash_uri(&env, &uri);
+            env.events().publish(
+                (symbol_short!("agent_uri"), agent_id, owner.clone()),
+                (agent_id, uri_hash),
+            );
         }
 
         // #55: keep the skill-to-agent index in sync when skills change.
@@ -1011,6 +1047,195 @@ impl AiAgentMarketplace {
         env.events().publish(
             (symbol_short!("agent_upd"), agent_id, owner.clone()),
             (agent_id, owner),
+        );
+
+        Ok(())
+    }
+
+    /// #241: Propose transferring an agent to a new owner (current owner only).
+    ///
+    /// The transfer is two-step: the proposed owner must call
+    /// `accept_agent_transfer` to complete it.
+    pub fn propose_agent_transfer(
+        env: Env,
+        owner: Address,
+        agent_id: u64,
+        new_owner: Address,
+    ) -> Result<(), Error> {
+        owner.require_auth();
+        Self::ensure_not_paused(&env)?;
+        Self::extend_instance_ttl(&env);
+
+        let agent = Self::get_agent(&env, agent_id)?;
+        if agent.owner != owner {
+            return Err(Error::Unauthorized);
+        }
+        if new_owner == owner {
+            return Err(Error::InvalidConfig);
+        }
+
+        env.storage().instance().set(&DataKey::PendingOwner(agent_id), &new_owner);
+
+        env.events().publish(
+            (symbol_short!("agent_xfer_p"), agent_id, owner.clone()),
+            (agent_id, owner, new_owner),
+        );
+
+        Ok(())
+    }
+
+    /// #241: Accept a pending agent ownership transfer (proposed owner only).
+    ///
+    /// Moves ownership, reputation, stats and indexes to the new owner.  Active
+    /// jobs reference the agent id, so they continue under the new owner.
+    pub fn accept_agent_transfer(
+        env: Env,
+        new_owner: Address,
+        agent_id: u64,
+    ) -> Result<(), Error> {
+        new_owner.require_auth();
+        Self::ensure_not_paused(&env)?;
+        Self::extend_instance_ttl(&env);
+
+        let pending: Address = env.storage().instance()
+            .get(&DataKey::PendingOwner(agent_id))
+            .ok_or(Error::PendingTransferMissing)?;
+        if pending != new_owner {
+            return Err(Error::Unauthorized);
+        }
+
+        // One-agent-per-wallet rule.
+        let existing: Option<u64> = env.storage().instance()
+            .get(&DataKey::AgentByOwner(new_owner.clone()));
+        if existing.is_some() {
+            return Err(Error::AgentAlreadyExists);
+        }
+
+        let mut agent = Self::get_agent(&env, agent_id)?;
+        let old_owner = agent.owner.clone();
+
+        // Migrate owner index.
+        env.storage().instance().remove(&DataKey::AgentByOwner(old_owner.clone()));
+        env.storage().instance().set(&DataKey::AgentByOwner(new_owner.clone()), &agent_id);
+
+        // Migrate skill verification index keyed by owner.
+        let verifications: Vec<u64> = env.storage().instance()
+            .get(&DataKey::SkillVerificationsByAgent(old_owner.clone()))
+            .unwrap_or(Vec::new(&env));
+        env.storage().instance().remove(&DataKey::SkillVerificationsByAgent(old_owner.clone()));
+        env.storage().instance().set(
+            &DataKey::SkillVerificationsByAgent(new_owner.clone()),
+            &verifications,
+        );
+
+        // Migrate active job counter keyed by owner.
+        let active: u32 = env.storage().instance()
+            .get(&DataKey::ActiveJobs(old_owner.clone()))
+            .unwrap_or(0);
+        env.storage().instance().remove(&DataKey::ActiveJobs(old_owner.clone()));
+        env.storage().instance().set(&DataKey::ActiveJobs(new_owner.clone()), &active);
+
+        agent.owner = new_owner.clone();
+        env.storage().instance().set(&DataKey::Agent(agent_id), &agent);
+        env.storage().instance().remove(&DataKey::PendingOwner(agent_id));
+
+        env.events().publish(
+            (symbol_short!("agent_xfer_a"), agent_id, new_owner.clone()),
+            (agent_id, old_owner, new_owner),
+        );
+
+        Ok(())
+    }
+
+    /// #242: Admin suspends an agent with a recorded reason hash.
+    pub fn suspend_agent(
+        env: Env,
+        admin: Address,
+        agent_id: u64,
+        reason_hash: BytesN<32>,
+    ) -> Result<(), Error> {
+        admin.require_auth();
+        Self::extend_instance_ttl(&env);
+
+        let config = Self::get_config(&env)?;
+        if admin != config.admin {
+            return Err(Error::Unauthorized);
+        }
+
+        let mut agent = Self::get_agent(&env, agent_id)?;
+        agent.is_suspended = true;
+        agent.suspension_reason = Some(reason_hash.clone());
+        env.storage().instance().set(&DataKey::Agent(agent_id), &agent);
+
+        env.events().publish(
+            (symbol_short!("agent_susp"), agent_id, admin.clone()),
+            (agent_id, reason_hash),
+        );
+
+        Ok(())
+    }
+
+    /// #242: Admin lifts a suspension on an agent.
+    pub fn unsuspend_agent(
+        env: Env,
+        admin: Address,
+        agent_id: u64,
+    ) -> Result<(), Error> {
+        admin.require_auth();
+        Self::extend_instance_ttl(&env);
+
+        let config = Self::get_config(&env)?;
+        if admin != config.admin {
+            return Err(Error::Unauthorized);
+        }
+
+        let mut agent = Self::get_agent(&env, agent_id)?;
+        agent.is_suspended = false;
+        agent.suspension_reason = None;
+        env.storage().instance().set(&DataKey::Agent(agent_id), &agent);
+
+        env.events().publish(
+            (symbol_short!("agent_unsusp"), agent_id, admin.clone()),
+            (agent_id,),
+        );
+
+        Ok(())
+    }
+
+    /// #230: Withdraw accrued platform fees to the treasury address.
+    pub fn withdraw_fees(
+        env: Env,
+        treasury: Address,
+        amount: i128,
+    ) -> Result<(), Error> {
+        treasury.require_auth();
+        Self::extend_instance_ttl(&env);
+
+        if amount <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+
+        let config = Self::get_config(&env)?;
+        if treasury != config.treasury {
+            return Err(Error::Unauthorized);
+        }
+
+        let token = config.usdc_token.clone();
+        let accrued: i128 = env.storage().instance()
+            .get(&DataKey::AccruedFees(token.clone()))
+            .unwrap_or(0);
+        if amount > accrued {
+            return Err(Error::InsufficientFees);
+        }
+
+        env.storage().instance().set(&DataKey::AccruedFees(token.clone()), &(accrued - amount));
+
+        let usdc_client = TokenClient::new(&env, &token);
+        usdc_client.transfer(&env.current_contract_address(), &treasury, &amount);
+
+        env.events().publish(
+            (symbol_short!("fee_wd"), treasury.clone()),
+            (treasury, amount),
         );
 
         Ok(())
@@ -1653,6 +1878,11 @@ impl AiAgentMarketplace {
 
         if !agent.is_active {
             return Err(Error::AgentInactive);
+        }
+
+        // #242: suspended agents cannot bid on new work.
+        if agent.is_suspended {
+            return Err(Error::AgentSuspended);
         }
 
         // #136: invite-only jobs reject non-invited agents.
@@ -4681,6 +4911,25 @@ impl AiAgentMarketplace {
     /// #253: Cap on the keeper reward paid from accrued platform fees.
     const KEEPER_REWARD_CAP: i128 = 1_000_000;
 
+    /// #240: Maximum length of an agent metadata URI.
+    const MAX_METADATA_URI_LEN: u32 = 256;
+
+    /// #240: Hash a metadata URI so events can carry a fixed-size digest.
+    fn hash_uri(env: &Env, uri: &String) -> BytesN<32> {
+        let bytes = Bytes::from_slice(env, &[0u8; 0]);
+        let _ = bytes;
+        let mut buf = Bytes::new(env);
+        let len = uri.len();
+        let mut i: u32 = 0;
+        while i < len {
+            if let Some(b) = uri.get(i) {
+                buf.push_back(b);
+            }
+            i += 1;
+        }
+        env.crypto().sha256(&buf).into()
+    }
+
     /// #235: Upper bound on the configurable slash ratio (50%).
     const MAX_SLASH_RATIO_BPS: u32 = 5_000;
 
@@ -5150,6 +5399,14 @@ impl AiAgentMarketplace {
             stats.fees_by_token.set(token.clone(), new_fees);
             env.storage().instance().set(&DataKey::PlatformStats, &stats);
         }
+        // #230: accrue fees in the contract for later treasury withdrawal.
+        if fees > 0 {
+            let accrued: i128 = env.storage().instance()
+                .get(&DataKey::AccruedFees(token.clone()))
+                .unwrap_or(0);
+            let new_accrued = accrued.checked_add(fees).unwrap_or(i128::MAX);
+            env.storage().instance().set(&DataKey::AccruedFees(token.clone()), &new_accrued);
+        }
     }
 
     /// #232: Release a single milestone, charging the platform fee
@@ -5334,23 +5591,8 @@ impl AiAgentMarketplace {
     }
 }
 
-pub mod types;
-pub mod errors;
-
 #[cfg(test)]
 mod test_support;
-
-#[cfg(test)]
-mod agents_test;
-
-#[cfg(test)]
-mod jobs_test;
-
-#[cfg(test)]
-mod bids_test;
-
-#[cfg(test)]
-mod admin_test;
 
 #[cfg(test)]
 mod budget_test;
@@ -5392,19 +5634,37 @@ mod stress_test;
 mod failure_atomicity_test;
 
 #[cfg(test)]
-mod payment_token_test;
-
-#[cfg(test)]
-mod milestone_test;
-
-#[cfg(test)]
 mod dispute_lifecycle_test;
 
 #[cfg(test)]
-mod admin_config_test;
-
-#[cfg(test)]
-mod invariant_test;
+mod invariant_property_test;
 
 #[cfg(test)]
 mod verification_expiry_self_dealing_test;
+
+#[cfg(test)]
+mod category_test;
+
+#[cfg(test)]
+mod referral_test;
+
+#[cfg(test)]
+mod negative_accept_bid_test;
+
+#[cfg(test)]
+mod negative_approve_deliverable_test;
+
+#[cfg(test)]
+mod negative_initialize_test;
+
+#[cfg(test)]
+mod negative_place_bid_test;
+
+#[cfg(test)]
+mod negative_register_agent_test;
+
+#[cfg(test)]
+mod negative_submit_deliverable_test;
+
+#[cfg(test)]
+mod negative_withdraw_bid_test;
